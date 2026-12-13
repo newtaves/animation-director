@@ -86,3 +86,16 @@ def test_redo_replaces_pending_review(runner, store):
     assert state["artifacts"]["script"]["revision"] == 2
     runner.act(job_id, {"action": "approve"})           # thread still usable
     assert store.load_state(job_id)["review"]["stage"] == "voice"
+
+
+def test_act_heals_lost_review_after_crash(runner, store):
+    """A run that dies between gate-interrupt and state-save leaves the mirror
+    without `review`; act() must recover it from the checkpoint and proceed."""
+    job_id = store.create("crash heal", tiny=True)
+    runner.start(job_id)
+    state = store.load_state(job_id)
+    state["review"] = None
+    store.save_state(job_id, state)
+    assert not store.load_state(job_id).get("review")
+    runner.act(job_id, {"action": "approve"})
+    assert store.load_state(job_id)["review"]["stage"] == "script"

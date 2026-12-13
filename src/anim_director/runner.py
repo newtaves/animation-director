@@ -32,14 +32,41 @@ class Runner:
         cp = build_graph(self.deps, open_checkpointer(self.store.checkpoint_path(job_id)))
         return cp, {"configurable": {"thread_id": job_id}}
 
+    def _pending_interrupt(self, graph, config):
+        """Review payload from a pending interrupt in the checkpoint, if any."""
+        try:
+            snap = graph.get_state(config)
+        except Exception:  # noqa: BLE001
+            return None
+        for t in snap.tasks or ():
+            intr = getattr(t, "interrupts", None) or ()
+            if intr:
+                return intr[0].value
+        return None
+
     def _persist(self, job_id: str, config: dict, result: dict | None = None) -> dict:
-        values = self._graph_for(job_id)[0].get_state(config).values
+        graph = self._graph_for(job_id)[0]
+        values = graph.get_state(config).values
+        payload = None
         if result and result.get("__interrupt__"):
-            # the gate's writes before interrupt() are not committed; surface the
-            # interrupt payload as the pending review in the human-readable mirror
-            values["review"] = result["__interrupt__"][0].value
+            payload = result["__interrupt__"][0].value
+        if payload is None:
+            # a crashed run can leave the interrupt committed in the checkpoint but
+            # missing from the mirror — re-attach so the gate is reviewable again
+            payload = self._pending_interrupt(graph, config)
+        values["review"] = payload
         self.store.save_state(job_id, values)
         return values
+
+    def _heal_review(self, job_id: str) -> bool:
+        graph, config = self._graph_for(job_id)
+        payload = self._pending_interrupt(graph, config)
+        if not payload:
+            return False
+        values = graph.get_state(config).values
+        values["review"] = payload
+        self.store.save_state(job_id, values)
+        return True
 
     # ---------- actions ----------
     def start(self, job_id: str) -> dict:
@@ -59,7 +86,14 @@ class Runner:
         return self._persist(job_id, config, result)
 
     def act(self, job_id: str, decision: dict) -> dict:
+        if self.store.is_locked(job_id):
+            raise RuntimeError(f"job {job_id} is running in another process — wait for it to pause. "
+                               f"If you are sure it crashed, delete jobs/{job_id}/.lock and retry.")
         state = self.store.load_state(job_id)
+        if not state.get("review"):
+            # crashed run: the checkpoint may still hold the pending gate interrupt
+            self._heal_review(job_id)
+            state = self.store.load_state(job_id)
         if not state.get("review"):
             raise RuntimeError(f"job {job_id} is not waiting for review "
                                f"(status: {self.store.registry()['jobs'][job_id]['status']})")

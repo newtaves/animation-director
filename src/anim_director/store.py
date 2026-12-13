@@ -96,6 +96,12 @@ class JobStore:
     def load_state(self, job_id: str) -> dict:
         return json.loads(self.state_path(job_id).read_text(encoding="utf-8"))
 
+    def is_locked(self, job_id: str) -> bool:
+        p = self.dir(job_id) / ".lock"
+        if not p.exists():
+            return False
+        return (time.time() - p.stat().st_mtime) < self.settings.lock_stale_seconds
+
     # ---------- artifacts ----------
     def record_artifact(self, state: dict, name: str, path: Path) -> dict:
         """Return the artifacts-dict entry for a freshly produced file."""
