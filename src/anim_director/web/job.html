@@ -1,0 +1,126 @@
+{% extends "_base.html" %}
+{% block content %}
+<p><a href="/">← all jobs</a></p>
+<h2>{{ topic[:70] }} <small>{{ job_id }}</small></h2>
+
+<div class="card">
+  <h3>Stages</h3>
+  <table>
+    <tr><th>stage</th><th>status</th><th>artifacts</th></tr>
+    {% for s in stages %}
+    <tr>
+      <td>{{ s }}</td>
+      <td>
+        {% set st = statuses.get(s, '-') %}
+        {% if st == 'needs_review' %}<span class="pill review">review</span>
+        {% elif st == 'approved' %}<span class="pill approved">approved</span>
+        {% elif st == 'skipped' %}<span class="pill skipped">skipped</span>
+        {% elif st == 'failed' %}<span class="pill failed">failed</span>
+        {% elif st == 'running' %}<span class="pill running">running</span>
+        {% else %}<span class="pill done">{{ st }}</span>{% endif %}
+      </td>
+      <td>
+        {% for a, kind in stage_artifacts.get(s, []) if a in artifacts %}
+          <a href="/jobs/{{ job_id }}/artifact/{{ a }}">{{ a }}</a>{% if not loop.last %}, {% endif %}
+        {% endfor %}
+      </td>
+      <td>
+        {% if st and st not in ('running',) and not running %}
+        <form method="post" action="/jobs/{{ job_id }}/redo">
+          <input type="hidden" name="stage" value="{{ s }}">
+          <button class="secondary tiny">redo ↺</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if state.get('finished') %}
+    <p><a href="/jobs/{{ job_id }}/artifact/final"><b>final.mp4</b></a> is ready.</p>
+  {% endif %}
+</div>
+
+{% if running %}
+<div class="card"><span class="pill running">running</span> pipeline is working — this page polls every 2s.</div>
+<script>setTimeout(() => location.reload(), 2000);</script>
+{% elif review %}
+<div class="card">
+  <h3>Review: {{ review.title }} <small>(rev {{ review.revision }})</small>
+    {% if review.can_feedback is sameas false %}<small>— max revisions reached</small>{% endif %}
+  </h3>
+  <pre>{{ review.preview }}</pre>
+  {% if review.feedback_note %}<p><small>last revision request: {{ review.feedback_note }}</small></p>{% endif %}
+
+  <div class="row">
+    <form method="post" action="/jobs/{{ job_id }}/action">
+      <input type="hidden" name="action" value="approve">
+      <button>Approve & continue</button>
+    </form>
+    {% if review.can_feedback %}
+    <form method="post" action="/jobs/{{ job_id }}/action" style="display:flex; gap:8px; flex:1;">
+      <input type="hidden" name="action" value="feedback">
+      <input name="feedback" placeholder="tell the LLM what to change…" style="flex:1; padding:9px; border-radius:8px; border:1px solid #2a2534; background:#1d1a26; color:#eee;">
+      <button class="secondary">Ask LLM to revise</button>
+    </form>
+    {% endif %}
+    {% if 'skip' in review.options %}
+    <form method="post" action="/jobs/{{ job_id }}/action">
+      <input type="hidden" name="action" value="skip">
+      <button class="secondary">Skip</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+{% for a in review.artifacts if a.kind == 'json' %}
+<div class="card">
+  <h3>Edit {{ a.name }} <small>(manual edit — saved changes are used as-is)</small></h3>
+  <details><summary>open editor</summary>
+  <form method="post" action="/jobs/{{ job_id }}/edit">
+    <input type="hidden" name="name" value="{{ a.name }}">
+    <textarea name="content" rows="16">{{ contents[a.name] }}</textarea>
+    <div class="row" style="margin-top:8px;">
+      <button class="secondary">Save</button>
+    </div>
+  </form>
+  <p><small>after saving, press "Approve & continue" — the changed file is detected and re-ingested</small></p>
+  </details>
+</div>
+{% endfor %}
+
+{% for a in review.artifacts if a.kind == 'images' %}
+<div class="card">
+  <h3>Stills</h3>
+  {% for f in still_files %}
+    <a href="/jobs/{{ job_id }}/still/{{ f }}"><img class="still" src="/jobs/{{ job_id }}/still/{{ f }}"></a>
+  {% endfor %}
+</div>
+{% endfor %}
+
+{% for a in review.artifacts if a.kind in ('audio', 'video') %}
+<div class="card">
+  <h3>{{ a.name }}</h3>
+  {% if a.kind == 'audio' %}<audio controls src="/jobs/{{ job_id }}/artifact/{{ a.name }}"></audio>
+  {% else %}<video controls style="max-width:100%; max-height:560px;" src="/jobs/{{ job_id }}/artifact/{{ a.name }}"></video>{% endif %}
+</div>
+{% endfor %}
+{% endif %}
+
+{% if state.get('error') %}
+<div class="card"><span class="pill failed">error</span> <code>{{ state.error }}</code></div>
+{% endif %}
+
+<div class="card">
+  <h3>Rewind to a stage</h3>
+  <form method="post" action="/jobs/{{ job_id }}/redo" class="row">
+    <select name="stage" style="padding:9px; border-radius:8px; background:#1d1a26; color:#eee; border:1px solid #2a2534;">
+      {% for s in stages if statuses.get(s) %}
+        <option value="{{ s }}">{{ s }} ({{ statuses.get(s) }})</option>
+      {% endfor %}
+    </select>
+    <input name="feedback" placeholder="optional note for the LLM…" style="flex:1; padding:9px; border-radius:8px; border:1px solid #2a2534; background:#1d1a26; color:#eee;">
+    <button class="secondary">Rewind & re-run</button>
+  </form>
+  <p><small>re-runs that stage and re-opens every later review gate; approved stages keep their old artifacts until overwritten</small></p>
+</div>
+{% endblock %}
