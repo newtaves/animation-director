@@ -1,12 +1,14 @@
 """Scene catalog: validated, LLM-editable scene spec consumed by the renderer."""
+import ast
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 BUILDER_NAMES = [
-    "generic", "earth_globe", "target_strike", "expectation", "never_stops", "battery_gj",
-    "reactors_gauge", "fulgurite", "plasma_column", "drill_depth", "eruption",
-    "finale_title", "label_card",
+    "custom", "generic", "earth_globe", "target_strike", "expectation", "never_stops",
+    "battery_gj", "reactors_gauge", "fulgurite", "plasma_column", "drill_depth",
+    "eruption", "finale_title", "label_card",
 ]
 
 ELEMENT_TYPES = [
@@ -16,7 +18,7 @@ ELEMENT_TYPES = [
 
 COLOR_TOKENS = ["accent", "accent2", "danger", "cool", "sky", "night", "ink", "paper", "white"]
 
-BG_TYPES = ["flat", "gradient", "sky", "ground", "space", "dusk", "lab"]
+BG_TYPES = ["flat", "gradient", "sky", "ground", "space", "dusk", "lab", "night"]
 
 MOTIONS = ["static", "pulse", "flicker", "grow", "spin", "drift", "rise", "shake"]
 
@@ -67,12 +69,61 @@ class Element(BaseModel):
         return v
 
 
+_BANNED_BUILTINS = {
+    "open", "eval", "exec", "compile", "__import__", "globals", "locals", "vars",
+    "dir", "getattr", "setattr", "delattr", "breakpoint", "input", "exit", "quit",
+}
+_DRAW_PARAMS = ["ctx", "t", "lt", "dur", "p", "pal", "h"]
+
+
+def validate_scene_code(code: str) -> str:
+    """Static sandbox check for custom scene code. Rejects imports, dunder/underscore
+    attribute access, banned builtins, and anything but simple top-level definitions;
+    requires a `def draw(ctx, t, lt, dur, p, pal, h)` entry point."""
+    if not code or not code.strip():
+        raise ValueError("custom scene needs non-empty `code` defining "
+                         "def draw(ctx, t, lt, dur, p, pal, h)")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        raise ValueError(f"scene code does not parse: {exc}") from None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError("imports are not allowed in scene code; use only the "
+                             "ctx/cairo objects and the h helpers passed to draw()")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError(f"attribute '.{node.attr}' is not allowed in scene code")
+        if isinstance(node, ast.Name) and node.id in _BANNED_BUILTINS:
+            raise ValueError(f"use of {node.id!r} is not allowed in scene code")
+    for node in tree.body:  # top level: defs and simple assignments only (no loops)
+        if isinstance(node, ast.FunctionDef):
+            continue
+        if isinstance(node, ast.Assign) and all(isinstance(tg, ast.Name) for tg in node.targets):
+            continue
+        if isinstance(node, ast.AnnAssign):
+            continue
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        raise ValueError("only function definitions and simple constant assignments "
+                         "are allowed at the top level of scene code")
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "draw":
+            args = [a.arg for a in node.args.args]
+            if args != _DRAW_PARAMS:
+                raise ValueError("scene code must define exactly "
+                                 "def draw(ctx, t, lt, dur, p, pal, h):")
+            return code
+    raise ValueError("scene code must define def draw(ctx, t, lt, dur, p, pal, h):")
+
+
 class Scene(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    type: str
+    type: str = "custom"
     start: float = Field(ge=0)
     end: float = Field(gt=0)
     params: dict[str, Any] = Field(default_factory=dict)
+    # custom-scene code (used when type == "custom")
+    code: str = Field(default="", max_length=8000)
     # generic-scene fields (used when type == "generic")
     bg: str = "flat"
     elements: list[Element] = Field(default_factory=list, max_length=8)
@@ -85,7 +136,7 @@ class Scene(BaseModel):
     @classmethod
     def known_builder(cls, v: str) -> str:
         if v not in BUILDER_NAMES:
-            raise ValueError(f"unknown scene type {v!r}; must be 'generic' or one of {BUILDER_NAMES}")
+            raise ValueError(f"unknown scene type {v!r}; must be one of {BUILDER_NAMES}")
         return v
 
     @field_validator("bg")
@@ -101,6 +152,12 @@ class Scene(BaseModel):
             raise ValueError("generic scenes need at least one element")
         return self
 
+    @model_validator(mode="after")
+    def custom_code_is_safe(self) -> "Scene":
+        if self.type == "custom":
+            validate_scene_code(self.code)
+        return self
+
 
 class SceneSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -114,8 +171,9 @@ class SceneSpec(BaseModel):
     @field_validator("palette")
     @classmethod
     def hex_colors(cls, v: dict[str, str]) -> dict[str, str]:
+        hex_re = re.compile(r"^#?[0-9a-fA-F]{6}$")
         for k, c in v.items():
-            if not (len(c) in (6, 7) and all(ch in "0123456789abcdefABCDEF#" for ch in c)):
+            if not hex_re.match(c):
                 raise ValueError(f"palette[{k!r}] = {c!r} is not a hex color")
         return v
 
@@ -132,17 +190,23 @@ def normalize_spec(spec: SceneSpec) -> dict:
     """Clamp times to a contiguous [0, total] timeline; snap whips to nearest cut."""
     scenes = sorted(spec.scenes, key=lambda s: s.start)
     scenes[0].start = 0.0
+    min_dur = 0.3
+    # close gaps and enforce minimum duration forward
     for a, b in zip(scenes, scenes[1:]):
         a.end = max(a.end, b.start)  # close gaps
         b.start = a.end
-    scenes[-1].end = spec.total
     for s in scenes:
-        if s.end <= s.start + 0.3:
-            s.end = s.start + 0.3
-    # propagate any end extension to the next scene's start
-    for i in range(len(scenes) - 1):
-        if scenes[i].end > scenes[i + 1].start:
-            scenes[i + 1].start = scenes[i].end
+        if s.end <= s.start + min_dur:
+            s.end = s.start + min_dur
+    # clamp the final scene to spec.total and pull earlier boundaries back if the
+    # minimum-duration extensions ran past the end (otherwise scenes go negative)
+    scenes[-1].end = spec.total
+    for i in range(len(scenes) - 1, -1, -1):
+        sc = scenes[i]
+        if sc.end - sc.start < min_dur:
+            sc.start = max(0.0, sc.end - min_dur)
+        if i > 0:
+            scenes[i - 1].end = sc.start
     cuts = [s.start for s in scenes[1:]]
     whips = []
     for w in spec.whips:

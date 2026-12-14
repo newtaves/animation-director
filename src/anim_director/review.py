@@ -13,7 +13,7 @@ STAGE_ARTIFACTS = {
 }
 
 STAGE_TITLES = {
-    "research": "Research — verified facts",
+    "research": "Research — story material for the writer",
     "script": "Script — narration text",
     "voice": "Voiceover — audio + word timings",
     "storyboard": "Storyboard — scene spec",
@@ -26,9 +26,19 @@ STAGE_TITLES = {
 
 def _preview_facts(state) -> str:
     f = state.get("facts") or {}
-    lines = [f"verified: {f.get('verified', False)}"]
+    lines = []
+    if not f.get("verified", False):
+        lines.append("verified: FALSE — claims ungrounded, treat as raw material only")
     for c in f.get("claims", []):
         lines.append(f"• {c.get('fact', '')}  [{c.get('source', '')[:40]}]")
+    if f.get("hooks"):
+        lines.append("opening angles: " + " | ".join(f["hooks"][:3]))
+    if f.get("misconceptions"):
+        lines.append("myths to bust: " + " | ".join(f["misconceptions"][:3]))
+    if f.get("analogies"):
+        lines.append("analogies: " + " | ".join(f["analogies"][:3]))
+    if f.get("guardrails"):
+        lines.append("guardrails: " + " | ".join(f["guardrails"][:3]))
     return "\n".join(lines)
 
 

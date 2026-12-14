@@ -2,11 +2,17 @@
 
 All builders draw in a virtual 1080x1920 space; the frame is scaled to the target
 resolution, so the same spec renders identically at 1080x1920 or tiny sizes.
+
+Custom scenes (`type: "custom"`) carry LLM-written `code` defining
+`def draw(ctx, t, lt, dur, p, pal, h)` — executed in a restricted namespace with
+compound vector helpers exposed through the `h` namespace.
 """
 import math
 import random
 import subprocess
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import cairo
 import numpy as np
@@ -14,7 +20,21 @@ import numpy as np
 INK = (0.133, 0.110, 0.133, 1)
 CREAM = (0.965, 0.949, 0.906, 1)
 WHITE = (1, 1, 1, 1)
+TEAL = (0.02, 0.84, 0.63, 1)  # stick-figure body default (matches character())
 TAU = math.pi * 2
+
+
+@lru_cache(maxsize=4)
+def _font_face(bold: bool = True) -> cairo.ToyFontFace:
+    """Cached cross-platform display font: Arial on Windows, DejaVu/Liberation on
+    Linux containers — cairo resolves the first installed family, others fall back."""
+    weight = cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL
+    for family in ("Arial", "Liberation Sans", "DejaVu Sans", "Montserrat", "Nunito"):
+        try:
+            return cairo.ToyFontFace(family, cairo.FONT_SLANT_NORMAL, weight)
+        except Exception:  # noqa: BLE001 — unknown family, try the next
+            continue
+    return cairo.ToyFontFace("sans-serif", cairo.FONT_SLANT_NORMAL, weight)
 
 
 def C(h, a=1.0):
@@ -59,7 +79,7 @@ def circle(ctx, x, y, r, fc=None, sc=None, lw=6, a=1.0):
 
 
 def text(ctx, s, x, y, size, c=WHITE, align="center", lw=0, oc=INK, alpha=1.0):
-    face = cairo.ToyFontFace("Arial", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    face = _font_face(bold=True)
     ctx.set_font_face(face); ctx.set_font_size(size)
     te = ctx.text_extents(s)
     if align == "center":
@@ -94,7 +114,7 @@ def shadow(ctx, x, y, rx, ry, a=0.22):
 
 def chip(ctx, s, x, y, size=32, bg=None, fg=INK, pad=22, alpha=1.0, lw=5):
     bg = bg or (1, 0.82, 0.25, 1)
-    face = cairo.ToyFontFace("Arial", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    face = _font_face(bold=True)
     ctx.set_font_face(face); ctx.set_font_size(size)
     te = ctx.text_extents(s)
     w = te.width + pad * 2; h = size + pad * 1.1
@@ -719,22 +739,6 @@ def b_label_card(ctx, t, lt, sc, R):
         draw_bolt(ctx, pts, 8, WHITE, C(pal["accent"]), 1)
 
 
-def b_label_card(ctx, t, lt, sc, R):
-    pal = R.pal
-    bg = str(sc["params"].get("bg", "cream"))
-    colors = {"cream": "#f6e3b4", "night": "#0b1330", "sky": "#8ed3f0", "dark": "#241428"}
-    ctx.rectangle(0, 0, 1080, 1920); fill(ctx, C(colors.get(bg, colors["cream"])))
-    fg = INK if bg in ("cream", "sky") else WHITE
-    title = sc["params"].get("title", "TITLE")
-    text(ctx, title, 540, 640, 84, fg, lw=14)
-    for i, ln in enumerate(sc["params"].get("lines", [])[:3]):
-        text(ctx, ln, 540, 780 + i * 62, 44, fg, lw=8, alpha=min(1, max(0, lt - 0.3 - i * 0.4)))
-    icon = sc["params"].get("icon", "none")
-    if icon == "bolt":
-        pts = bolt_pts(540, 320, 540, 520, seed=3, n=8, jitter=30)
-        draw_bolt(ctx, pts, 8, WHITE, C(pal["accent"]), 1)
-
-
 # ================= generic scene interpreter =================
 def _resolve_color(R, token):
     if token == "ink":
@@ -763,7 +767,7 @@ def draw_bg(ctx, sc, R, t):
         ctx.rectangle(0, 1100, 1080, 820); fill(ctx, C("#d9a441"))
         ctx.rectangle(0, 1100, 1080, 14); fill(ctx, C("#b57d2c"))
         cloud(ctx, 220, 360, 0.9, WHITE, 0.85)
-    elif bg == "space":
+    elif bg in ("space", "night"):
         g = cairo.LinearGradient(0, 0, 0, 1920)
         g.add_color_stop_rgb(0, *C("#050818")[:3]); g.add_color_stop_rgb(0.65, *C("#0b1330")[:3])
         g.add_color_stop_rgb(1, 0.02, 0.03, 0.09)
@@ -821,7 +825,21 @@ def _draw_element(ctx, t, lt, el, R):
         draw_bolt(ctx, pts, max(3, s * 0.015), WHITE, col, a)
         glow(ctx, 0, s * 0.45, s * 0.25, col, 0.4 * a)
     elif typ == "stick_figure":
-        character(ctx, 0, 0, s / 300.0, params.get("pose"), params.get("face"), body=col if el.get("color") != "ink" else TEAL, alpha=a)
+        # the storyboard LLM sometimes sends pose/face as strings despite the dict
+        # contract — coerce instead of crashing character()
+        pose = params.get("pose")
+        if not isinstance(pose, dict):
+            pose = {}
+        face = params.get("face")
+        if isinstance(face, str):
+            face = {"smile": {"mouth": "smile"}, "grin": {"mouth": "grin"},
+                    "flat": {"mouth": "flat"}, "meh": {"mouth": "flat"},
+                    "shock": {"eyes": "wide", "mouth": "o"},
+                    "surprised": {"eyes": "wide", "mouth": "o"}}.get(face.lower(), {})
+        elif not isinstance(face, dict):
+            face = {}
+        character(ctx, 0, 0, s / 300.0, pose or None, face or None,
+                  body=col if el.get("color") != "ink" else TEAL, alpha=a)
     elif typ == "orb":
         glow(ctx, 0, 0, s * 0.6, col, 0.5 * a)
         circle(ctx, 0, 0, s * 0.3, col, None, 0, 0.95 * a)
@@ -934,6 +952,215 @@ def _draw_element(ctx, t, lt, el, R):
     ctx.restore()
 
 
+# ================= custom scene code-gen (LLM-written draw functions) ==========
+_SAFE_BUILTIN_NAMES = ("abs", "min", "max", "round", "int", "float", "bool", "str",
+                       "range", "len", "enumerate", "zip", "sum", "sorted",
+                       "True", "False", "None")
+
+
+def compile_scene_fn(code: str):
+    """Compile custom scene code into its draw() under a restricted namespace."""
+    import builtins as _builtins
+    safe = {name: getattr(_builtins, name, None) for name in _SAFE_BUILTIN_NAMES
+            if not name[0].isupper()}
+    ns: dict = {"__builtins__": safe, "math": math, "cairo": cairo}
+    exec(compile(code, "<scene-code>", "exec"), ns)  # noqa: S102 — sandboxed by validate_scene_code
+    fn = ns.get("draw")
+    if not callable(fn):
+        raise ValueError("scene code must define def draw(ctx, t, lt, dur, p, pal, h)")
+    return fn
+
+
+def _skyline(ctx, x0, base_y, width, max_h, seed=0, lit=True, col=None):
+    """Multi-building city silhouette: varied rooflines (spires, steps, slopes)
+    and lit window grids. Never a single bare rectangle."""
+    col = col or C("#1b2a44")
+    rng = random.Random(int(seed) * 7919 + 11)
+    n = max(3, int(width / 95))
+    bw_avg = width / n
+    x = float(x0)
+    while x < x0 + width - 14:
+        bw = min(bw_avg * rng.uniform(0.72, 1.28), x0 + width - x)
+        bh = max(50.0, max_h * rng.uniform(0.30, 1.0))
+        top = base_y - bh
+        ctx.rectangle(x, top, bw, bh)
+        fill(ctx, col, 1.0)
+        stroke(ctx, INK, 4, 0.85)
+        cxm = x + bw / 2
+        kind = rng.random()
+        if kind < 0.28:                              # antenna spire + beacon
+            spire = rng.uniform(0.15, 0.4) * bh + 22
+            ctx.move_to(cxm, top); ctx.line_to(cxm, top - spire)
+            stroke(ctx, col, 4.5, 1.0)
+            circle(ctx, cxm, top - spire, 5.5, C("#ff6b57"), None, 0, 0.9)
+        elif kind < 0.50:                            # stepped setback roof
+            st = bw * 0.18
+            ctx.rectangle(x + st, top - bh * 0.13, bw - 2 * st, bh * 0.13 + 2)
+            fill(ctx, col, 1.0); stroke(ctx, INK, 3, 0.85)
+        elif kind < 0.68:                            # sloped roof
+            ctx.move_to(x, top); ctx.line_to(cxm, top - bh * 0.15)
+            ctx.line_to(x + bw, top); ctx.close_path()
+            fill(ctx, col, 1.0); stroke(ctx, INK, 3, 0.85)
+        if lit:
+            wa, ha, gx, gy = 8.0, 12.0, 16.0, 24.0
+            wy = top + 14
+            while wy + ha < base_y - 16:
+                wx = x + 9
+                while wx + wa < x + bw - 9:
+                    if rng.random() < 0.62:
+                        warm = C("#ffd76e") if rng.random() < 0.78 else C("#bfe3ff")
+                        ctx.rectangle(wx, wy, wa, ha)
+                        fill(ctx, warm, 0.88)
+                    wx += wa + gx
+                wy += ha + gy
+        x += bw + rng.uniform(8, 18)
+
+
+def _earth_curved(ctx, cx, cy, r, rot=0.0):
+    """Globe with radial atmosphere glow and curved Bezier continent coastlines.
+    Never plain ovals."""
+    # atmosphere: annulus fill so we never wash the existing background
+    atm = cairo.RadialGradient(cx, cy, r * 0.92, cx, cy, r * 1.38)
+    atm.add_color_stop_rgba(0, 0.45, 0.75, 1.0, 0.50)
+    atm.add_color_stop_rgba(0.55, 0.35, 0.62, 0.95, 0.20)
+    atm.add_color_stop_rgba(1, 0.30, 0.55, 0.90, 0.0)
+    ctx.save()
+    ctx.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    ctx.arc(cx, cy, r * 1.38, 0, TAU)
+    ctx.arc(cx, cy, r * 0.985, 0, TAU)
+    ctx.set_source(atm); ctx.fill()
+    ctx.restore()
+    # ocean sphere with offset light
+    og = cairo.RadialGradient(cx - r * 0.35, cy - r * 0.42, r * 0.08, cx, cy, r * 1.05)
+    og.add_color_stop_rgb(0, 0.36, 0.66, 0.93)
+    og.add_color_stop_rgb(0.65, 0.13, 0.35, 0.66)
+    og.add_color_stop_rgb(1, 0.05, 0.16, 0.38)
+    ctx.arc(cx, cy, r, 0, TAU); ctx.set_source(og); ctx.fill()
+    # continents: smooth closed Bezier blobs, clipped to the sphere
+    ctx.save()
+    ctx.arc(cx, cy, r, 0, TAU); ctx.clip()
+    rng = random.Random(int(abs(rot) * 1000) + 42)
+    for i in range(5):
+        ang = rot + TAU * (i + rng.uniform(-0.3, 0.3)) / 5
+        d = r * rng.uniform(0.12, 0.60)
+        bx = cx + math.cos(ang) * d
+        by = cy + math.sin(ang) * d * 0.85
+        size = r * rng.uniform(0.20, 0.42)
+        k = 8
+        pts = []
+        for j in range(k):
+            a2 = TAU * j / k + rng.uniform(-0.25, 0.25)
+            r2 = size * rng.uniform(0.55, 1.35)
+            pts.append((bx + math.cos(a2) * r2, by + math.sin(a2) * r2 * 0.72))
+        ctx.move_to(*pts[0])
+        for j in range(k):                           # Catmull-Rom -> cubic Beziers
+            p0, p1 = pts[j], pts[(j + 1) % k]
+            pm = pts[(j - 1) % k]; pn = pts[(j + 2) % k]
+            c1 = (p0[0] + (p1[0] - pm[0]) / 6, p0[1] + (p1[1] - pm[1]) / 6)
+            c2 = (p1[0] - (pn[0] - p0[0]) / 6, p1[1] - (pn[1] - p0[1]) / 6)
+            ctx.curve_to(c1[0], c1[1], c2[0], c2[1], p1[0], p1[1])
+        ctx.close_path()
+        fill(ctx, C("#3e9e5f"), 1.0)
+        stroke(ctx, C("#2c7043"), 3, 0.9)
+    # day/night terminator + specular
+    tg = cairo.RadialGradient(cx + r * 0.75, cy + r * 0.55, r * 0.1, cx + r * 0.3, cy + r * 0.2, r * 1.7)
+    tg.add_color_stop_rgba(0, 0, 0, 0, 0.0)
+    tg.add_color_stop_rgba(0.55, 0, 0, 0, 0.16)
+    tg.add_color_stop_rgba(1, 0, 0, 0.02, 0.55)
+    ctx.set_source(tg); ctx.rectangle(cx - r, cy - r, 2 * r, 2 * r); ctx.fill()
+    circle(ctx, cx - r * 0.38, cy - r * 0.42, r * 0.30, C("#ffffff"), None, 0, 0.20)
+    ctx.restore()
+    circle(ctx, cx, cy, r, None, INK, 6, 1.0)
+
+
+def _scene_h(t: float, start: float = 0.0) -> SimpleNamespace:
+    """The `h` helper namespace handed to custom draw() code."""
+    def clamp(x, lo, hi):
+        return max(lo, min(hi, x))
+
+    def lerp(a, b, k):
+        return a + (b - a) * clamp(k, 0.0, 1.0)
+
+    def ease_out_back(x):
+        x = clamp(x, 0.0, 1.0)
+        c1 = 1.70158
+        return 1 + (c1 + 1) * (x - 1) ** 3 + c1 * (x - 1) ** 2
+
+    def ease_in_out(x):
+        x = clamp(x, 0.0, 1.0)
+        return 4 * x ** 3 if x < 0.5 else 1 - ((-2 * x + 2) ** 3) / 2
+
+    return SimpleNamespace(
+        draw_bg=lambda ctx, bg: draw_bg(ctx, {"bg": str(bg), "start": start, "params": {}}, None, t),
+        character=lambda ctx, x, yf, s=1.0, pose=None, face=None, body=None, alpha=1.0:
+            character(ctx, x, yf, s, pose, face, body, alpha),
+        skyline=lambda ctx, x0, base_y, width, max_h, seed=0, lit=True, col=None:
+            _skyline(ctx, x0, base_y, width, max_h, seed, lit, col),
+        earth_curved=lambda ctx, cx, cy, r, rot=0.0: _earth_curved(ctx, cx, cy, r, rot),
+        text=text, chip=chip, C=C,
+        math=math, clamp=clamp, lerp=lerp,
+        ease_out_back=ease_out_back, ease_in_out=ease_in_out)
+
+
+def b_custom(ctx, t, lt, sc, R, fn=None):
+    """LLM-written bespoke vector scene. Drawn on an isolated scratch surface so
+    broken scene code can never poison the render pipeline's context (a cairo
+    error status is sticky); unexpected runtime errors fall back to the generic
+    element interpreter."""
+    code = sc.get("code") or ""
+    if not code:
+        return b_generic(ctx, t, lt, sc, R)
+    if fn is None:
+        fn = R._fn_cache.get(code)
+        if fn is None:
+            try:
+                fn = compile_scene_fn(code)
+            except Exception:  # noqa: BLE001 — bad code must never kill a render
+                return b_generic(ctx, t, lt, sc, R)
+            R._fn_cache[code] = fn
+    start = float(sc.get("start", 0.0))
+    dur = max(0.05, float(sc.get("end", start + 1.0)) - start)
+    p = min(1.0, max(0.0, lt / dur))
+    camera = ctx.get_matrix()
+    sctx = cairo.Context(R.tmp_custom)   # fresh status every frame
+    sctx.set_matrix(camera)
+    clear(sctx)
+    try:
+        fn(sctx, t, lt, dur, p, R.pal, _scene_h(t, start))
+    except Exception:  # noqa: BLE001 — runtime error: repaint via generic interpreter
+        sctx = cairo.Context(R.tmp_custom)  # may have poisoned the previous context
+        sctx.set_matrix(camera)
+        clear(sctx)
+        b_generic(sctx, t, lt, sc, R)
+    ctx.save()
+    ctx.identity_matrix()
+    ctx.set_source_surface(R.tmp_custom, 0, 0)
+    ctx.paint()
+    ctx.restore()
+
+
+def dry_run_scene(sc: dict, pal: dict | None = None) -> None:
+    """Compile and execute a custom scene's draw() on a scratch surface at
+    p = 0.0 / 0.5 / 1.0. Raises on any error — used by the storyboard stage to
+    reject broken code before it ever reaches render_video."""
+    code = sc.get("code") or ""
+    if not code:
+        return
+    fn = compile_scene_fn(code)
+    from .catalog import DEFAULT_PALETTE
+    merged = dict(DEFAULT_PALETTE)
+    merged.update(pal or {})
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 270, 480)
+    ctx = cairo.Context(surf)
+    ctx.scale(0.25, 0.25)
+    start = float(sc.get("start", 0.0))
+    dur = max(0.05, float(sc.get("end", start + 1.0)) - start)
+    h = _scene_h(start, start)
+    for p in (0.0, 0.5, 1.0):
+        lt = p * dur
+        fn(ctx, start + lt, lt, dur, p, merged, h)
+
+
 def b_generic(ctx, t, lt, sc, R):
     pal = R.pal
     draw_bg(ctx, sc, R, t)
@@ -956,6 +1183,7 @@ def b_generic(ctx, t, lt, sc, R):
 
 
 BUILDERS = {
+    "custom": b_custom,
     "generic": b_generic,
     "earth_globe": b_earth_globe, "target_strike": b_target_strike, "expectation": b_expectation,
     "never_stops": b_never_stops, "battery_gj": b_battery_gj, "reactors_gauge": b_reactors_gauge,
@@ -968,7 +1196,7 @@ CAM = {
     "never_stops": (15, 1.03, 1.07), "battery_gj": (6, 1.00, 1.05), "reactors_gauge": (6, 1.00, 1.04),
     "fulgurite": (8, 1.04, 1.09), "plasma_column": (12, 1.03, 1.08), "drill_depth": (8, 1.02, 1.07),
     "eruption": (12, 1.00, 1.05), "finale_title": (10, 1.02, 1.08), "label_card": (6, 1.00, 1.04),
-    "generic": (8, 1.02, 1.06),
+    "generic": (8, 1.02, 1.06), "custom": (8, 1.02, 1.06),
 }
 SHAKE = {"target_strike", "never_stops", "plasma_column", "eruption"}
 
@@ -986,11 +1214,13 @@ class Renderer:
         merged = dict(DEFAULT_PALETTE)
         merged.update({k: v for k, v in (spec.get("palette") or {}).items()})
         self.pal = merged  # hex strings; builders wrap with C()
+        self._fn_cache: dict[str, object] = {}  # compiled custom scene code, per scene code
         self.captions = self._build_captions(words) if spec.get("captions", True) else []
         self.surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         self.ctx = cairo.Context(self.surf)
         self.tmp_a = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         self.tmp_b = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        self.tmp_custom = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         self.tmp_a_ctx = cairo.Context(self.tmp_a)
         self.tmp_b_ctx = cairo.Context(self.tmp_b)
         self.stride = self.surf.get_stride()
@@ -1036,7 +1266,7 @@ class Renderer:
                 k = min(1, max(0, (t - s) / 0.12))
                 sc = 0.84 + 0.16 * backout(k)
                 size = 76
-                face = cairo.ToyFontFace("Arial", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                face = _font_face(bold=True)
                 ctx.set_font_face(face); ctx.set_font_size(size)
                 if ctx.text_extents(txt).width > 900:
                     size = 64

@@ -1,5 +1,6 @@
 """Runner: drives the graph per job, persists the state mirror, handles HITL decisions."""
 import os
+import time
 from pathlib import Path
 
 from langgraph.types import Command
@@ -44,12 +45,34 @@ class Runner:
                 return intr[0].value
         return None
 
-    def _persist(self, job_id: str, config: dict, result: dict | None = None) -> dict:
+    def _run_graph(self, graph, inp, config):
+        """Stream the run so the CLI shows stage progress instead of silence.
+        Returns the interrupt payload when the graph parks at a review gate."""
+        interrupt_payload = None
+        last = time.time()
+        for chunk in graph.stream(inp, config, stream_mode="updates"):
+            for name, upd in chunk.items():
+                now = time.time()
+                dt = now - last
+                last = now
+                if name == "__interrupt__":
+                    try:
+                        interrupt_payload = upd[0].value
+                        console.print(f"[yellow]-> paused for review:[/yellow] "
+                                      f"{interrupt_payload.get('stage')} "
+                                      f"({interrupt_payload.get('title', '')})")
+                    except Exception:  # noqa: BLE001
+                        console.print("[yellow]-> paused for review[/yellow]")
+                elif name == "__end__":
+                    continue
+                else:
+                    console.print(f"  [cyan]-> {name}[/cyan] ({dt:.1f}s)")
+        return interrupt_payload
+
+    def _persist(self, job_id: str, config: dict, interrupt_payload: dict | None = None) -> dict:
         graph = self._graph_for(job_id)[0]
         values = graph.get_state(config).values
-        payload = None
-        if result and result.get("__interrupt__"):
-            payload = result["__interrupt__"][0].value
+        payload = interrupt_payload
         if payload is None:
             # a crashed run can leave the interrupt committed in the checkpoint but
             # missing from the mirror — re-attach so the gate is reviewable again
@@ -79,11 +102,11 @@ class Runner:
         try:
             with self.store.lock(job_id):
                 self.store.register(job_id, status="running")
-                result = graph.invoke(init, config)
+                interrupt_payload = self._run_graph(graph, init, config)
         except Exception as exc:  # noqa: BLE001
             self._fail(job_id, exc)
             raise
-        return self._persist(job_id, config, result)
+        return self._persist(job_id, config, interrupt_payload)
 
     def act(self, job_id: str, decision: dict) -> dict:
         if self.store.is_locked(job_id):
@@ -101,11 +124,11 @@ class Runner:
         try:
             with self.store.lock(job_id):
                 self.store.register(job_id, status="running")
-                result = graph.invoke(Command(resume=decision), config)
+                interrupt_payload = self._run_graph(graph, Command(resume=decision), config)
         except Exception as exc:  # noqa: BLE001
             self._fail(job_id, exc)
             raise
-        return self._persist(job_id, config, result)
+        return self._persist(job_id, config, interrupt_payload)
 
     def redo(self, job_id: str, target: str, feedback: str = "") -> dict:
         """Rewind to `target`: stages before it skip (artifacts kept, gates auto-approve),
@@ -128,11 +151,24 @@ class Runner:
                 }
                 values.update({"review": None, "finished": False, "error": None,
                                "manual_edit": False, "last_decision": None})
-                result = graph.invoke(values, config)
+                interrupt_payload = self._run_graph(graph, values, config)
         except Exception as exc:  # noqa: BLE001
             self._fail(job_id, exc)
             raise
-        return self._persist(job_id, config, result)
+        return self._persist(job_id, config, interrupt_payload)
+
+    def ensure_recovered(self, job_id: str) -> None:
+        """Public crash recovery: if the registry says 'running' but no live process
+        holds the lock, re-attach a pending gate review from the checkpoint (fixing
+        the registry) — or mark the job 'interrupted' if it died mid-stage."""
+        reg = self.store.registry()["jobs"].get(job_id, {})
+        if reg.get("status") != "running":
+            return
+        if self.store.is_locked(job_id):
+            return  # a live CLI/web process owns it
+        self._heal_review(job_id)
+        if self.store.registry()["jobs"].get(job_id, {}).get("status") == "running":
+            self.store.register(job_id, status="interrupted")
 
     def _fail(self, job_id: str, exc: Exception):
         console.print(f"[bold red]stage failed:[/bold red] {exc}")

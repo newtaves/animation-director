@@ -54,6 +54,9 @@ uv run anim doctor
 
 `uv run anim web` → http://127.0.0.1:8765
 
+- Ctrl+C shuts down cleanly within ~5s even with browser tabs open
+  (open media/poll connections would otherwise block the drain forever on Windows).
+
 - dashboard: all jobs, stage, status
 - job page: stage table, artifact links, and when a gate is pending:
   - **Approve & continue**

@@ -150,6 +150,8 @@ def _print_status(store: JobStore, job_id: str) -> None:
     if not store.exists(job_id):
         console.print(f"[red]unknown job {job_id}[/red]")
         raise typer.Exit(1)
+    from .runner import Runner  # lazy: recover crashed runs on inspection
+    Runner(store, get_settings()).ensure_recovered(job_id)
     state = store.load_state(job_id)
     table = Table(title=f"job {job_id}: {state.get('topic', '')[:50]}")
     table.add_column("stage"); table.add_column("status"); table.add_column("artifacts")
@@ -173,7 +175,11 @@ def web(host: str = typer.Option(None), port: int = typer.Option(None, min=1, ma
     import uvicorn
     s = get_settings()
     from .webapp import app as webapp
-    uvicorn.run(webapp, host=host or s.web_host, port=port or s.web_port, log_level="info")
+    # timeout_graceful_shutdown is what makes Ctrl+C exit on Windows: open browser
+    # connections (the <audio> range stream on mix.wav, status polls) would otherwise
+    # keep the graceful drain waiting forever.
+    uvicorn.run(webapp, host=host or s.web_host, port=port or s.web_port, log_level="info",
+                timeout_keep_alive=5, timeout_graceful_shutdown=5)
 
 
 @app.command()

@@ -39,6 +39,7 @@ class LLMClient:
         self.settings = settings
         self.fake_map = fake_map  # schema name -> callable(system, user) -> dict
         self._model = None
+        self._vision = None
         self.calls: list[dict] = []
 
     @property
@@ -94,6 +95,47 @@ class LLMClient:
                 ]
         raise RuntimeError(f"LLM could not produce valid {schema.__name__}: {last_error}")
 
+    def complete_vision_json(self, system: str, text: str, image_b64: str,
+                             schema: type[BaseModel], max_retries: int = 1):
+        """Ask the vision model about one image; returns a validated pydantic model."""
+        if self.fake_map and schema.__name__ in self.fake_map:
+            return schema.model_validate(self.fake_map[schema.__name__](system, text))
+        vision = self._vision_model()
+        messages = [("system", system),
+                    ("human", [{"type": "text", "text": text},
+                               {"type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{image_b64}"}}])]
+        last_error: Exception | None = None
+        for attempt in range(max_retries + 1):
+            resp = vision.invoke(messages)
+            raw = resp.content
+            if isinstance(raw, list):
+                raw = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in raw)
+            self.calls.append({"schema": schema.__name__, "attempt": attempt, "chars": len(str(raw))})
+            try:
+                return schema.model_validate(_extract_json(raw))
+            except (json.JSONDecodeError, ValidationError) as exc:
+                last_error = exc
+                messages = messages + [
+                    ("human", f"Your previous reply was not valid JSON against the schema:\n"
+                              f"{str(exc)[:600]}\nReply again with ONLY corrected JSON."),
+                ]
+        raise RuntimeError(f"vision LLM could not produce valid {schema.__name__}: {last_error}")
+
+    def _vision_model(self):
+        if self._vision is None:
+            from langchain_fireworks import ChatFireworks
+            s = self.settings
+            self._vision = ChatFireworks(
+                model=s.vision_model,
+                api_key=s.fireworks_api_key,
+                temperature=0.2,
+                max_tokens=min(s.fireworks_max_tokens, 8192),
+                timeout=s.llm_timeout,
+                max_retries=2,
+            )
+        return self._vision
+
 
 # ---------------- fake model (offline tests / dev) ----------------
 def fake_llm_map() -> dict:
@@ -101,13 +143,28 @@ def fake_llm_map() -> dict:
     from .nodes.schemas import (AudioSpec, FactsSpec, QaReport, ScriptSpec)
 
     def _input_json(user: str) -> dict:
-        m = re.search(r"INPUT_JSON:\s*(\{.*\})\s*$", user, re.S)
-        return json.loads(m.group(1)) if m else {}
+        """Parse the INPUT_JSON payload — the FIRST balanced object after the marker,
+        ignoring anything appended after it (e.g. a previous-spec revision block)."""
+        m = re.search(r"INPUT_JSON:", user)
+        if not m:
+            return {}
+        tail = user[m.end():]
+        i = tail.find("{")
+        if i < 0:
+            return {}
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(tail[i:])
+            return obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            return {}
 
     def facts(system, user):
         return {"claims": [{"fact": "Lightning flashes about 44 times per second worldwide.",
                             "source": "reference"}],
-                "guardrails": ["stick to the verified claims above"], "verified": True}
+                "hooks": ["open on the most surprising claim"],
+                "misconceptions": ["MYTH: x — actually: y"],
+                "analogies": ["a mountain in a teaspoon"],
+                "guardrails": ["stick to the researched claims above"], "verified": True}
 
     def script(system, user):
         return {"title": _input_json(user).get("topic", "test")[:60],
@@ -131,31 +188,45 @@ def fake_llm_map() -> dict:
         cuts = data.get("cuts", [])
         total = float(data.get("total", 10.0))
         bounds = [s["t0"] for s in sentences] + [total]
-        bgs = ["space", "sky", "lab", "dusk", "ground", "gradient", "space"]
-        el_sets = [
-            [{"type": "orb", "x": 540, "y": 700, "size": 420, "motion": "pulse", "color": "accent"}],
-            [{"type": "bolt", "x": 540, "y": 640, "size": 620, "motion": "flicker", "color": "accent"},
-             {"type": "rings", "x": 540, "y": 1020, "size": 320, "color": "danger", "motion": "spin"}],
-            [{"type": "stick_figure", "x": 700, "y": 1080, "size": 300, "color": "cool"},
-             {"type": "card", "x": 300, "y": 560, "size": 320, "params": {"lines": ["idea one", "idea two"]}}],
-            [{"type": "bar", "x": 540, "y": 700, "size": 640, "motion": "grow", "color": "accent2"}],
-            [{"type": "gauge", "x": 320, "y": 640, "size": 340, "color": "danger"},
-             {"type": "grid", "x": 770, "y": 620, "size": 420, "color": "cool", "params": {"count": 12}}],
-            [{"type": "cross_section", "x": 540, "y": 900, "size": 720, "color": "accent"},
-             {"type": "column", "x": 540, "y": 900, "size": 520, "color": "cool", "motion": "flicker"}],
-            [{"type": "cone", "x": 540, "y": 1120, "size": 520, "motion": "grow", "color": "accent2"},
-             {"type": "particles", "x": 540, "y": 680, "size": 420, "color": "white", "params": {"count": 20}}],
+        codes = [
+            # pulsing orb with orbiting moon
+            ("def draw(ctx, t, lt, dur, p, pal, h):\n"
+             "    h.draw_bg(ctx, 'space')\n"
+             "    r = h.lerp(150, 330, h.ease_in_out(p))\n"
+             "    glow = h.C(pal['accent'])\n"
+             "    ctx.set_source_rgba(glow[0], glow[1], glow[2], 0.25)\n"
+             "    ctx.arc(540, 720, r * 1.5, 0, 6.2832); ctx.fill()\n"
+             "    ctx.set_source_rgba(glow[0], glow[1], glow[2], 0.95)\n"
+             "    ctx.arc(540, 720, r, 0, 6.2832); ctx.fill()\n"
+             "    ma = t * 2.1\n"
+             "    mx, my = 540 + h.math.cos(ma) * 430, 720 + h.math.sin(ma) * 200\n"
+             "    ctx.set_source_rgba(0.95, 0.95, 1, 1)\n"
+             "    ctx.arc(mx, my, 42, 0, 6.2832); ctx.fill()\n"
+             "    h.text(ctx, 'orbital!', 540, 340, 54, (1, 1, 1, 0.95))\n"),
+            # city skyline at dusk with figure
+            ("def draw(ctx, t, lt, dur, p, pal, h):\n"
+             "    h.draw_bg(ctx, 'night')\n"
+             "    h.skyline(ctx, 70, 1180, 940, 430, seed=5, lit=True, col=h.C(pal['night']))\n"
+             "    y = h.lerp(1180, 900, h.ease_out_back(p))\n"
+             "    h.character(ctx, 540, y, 0.95, body=h.C(pal['accent']))\n"
+             "    h.text(ctx, 'the city never stops', 540, 300, 44, (1, 1, 1, 0.9))\n"),
+            # globe with continents + progress ring
+            ("def draw(ctx, t, lt, dur, p, pal, h):\n"
+             "    h.draw_bg(ctx, 'gradient')\n"
+             "    h.earth_curved(ctx, 540, 660, 240, rot=lt * 0.5)\n"
+             "    ctx.set_source_rgba(*h.C(pal['accent2'])[:3], 0.9)\n"
+             "    ctx.set_line_width(18)\n"
+             "    ctx.arc(540, 660, 320, -1.5708, -1.5708 + 6.2832 * p); ctx.stroke()\n"
+             "    h.chip(ctx, f'{int(p * 100)} percent', 540, 1100, 40, h.C(pal['accent']), (0,0,0,1))\n"),
         ]
+        bgs = ["space", "night", "gradient"]
         scenes = []
         for i, s_ in enumerate(sentences):
-            els = [dict(e) for e in el_sets[i % len(el_sets)]]
-            scenes.append({"type": "generic", "start": bounds[i], "end": bounds[i + 1],
-                           "bg": bgs[i % len(bgs)], "elements": els,
-                           "header": s_["text"][:32], "subhead": "", "chip": "", "note": ""})
+            scenes.append({"type": "custom", "start": bounds[i], "end": bounds[i + 1],
+                           "bg": bgs[i % len(bgs)], "code": codes[i % len(codes)]})
         if not scenes:
-            scenes = [{"type": "generic", "start": 0.0, "end": total, "bg": "lab",
-                       "elements": [{"type": "orb", "x": 540, "y": 700, "size": 400}],
-                       "header": "TEST", "subhead": "", "chip": "", "note": ""}]
+            scenes = [{"type": "custom", "start": 0.0, "end": total, "bg": "space",
+                       "code": codes[0]}]
         whips = [float(c) for c in cuts[1::2]]
         return SceneSpec(title="fake", total=total, scenes=scenes, whips=whips).model_dump()
 
@@ -171,5 +242,8 @@ def fake_llm_map() -> dict:
         return {"verdict": verdict, "summary": "fake triage",
                 "issues": det.get("issues", [])}
 
+    def visioncheck(system, user):
+        return {"pass": True, "critique": ""}
+
     return {"FactsSpec": facts, "ScriptSpec": script, "SceneSpec": storyboard,
-            "AudioSpec": audio, "QaReport": qa}
+            "AudioSpec": audio, "QaReport": qa, "VisionCheck": visioncheck}

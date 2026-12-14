@@ -83,3 +83,22 @@ def test_feedback_and_finish_via_web(client):
     j = c.get(f"/jobs/{job_id}/status").json()
     assert j["finished"], j
     assert c.get(f"/jobs/{job_id}/artifact/final").status_code == 200
+
+
+def test_crashed_run_recovers_on_page_view(runner, store, settings):
+    """Registry stuck at 'running' (crashed CLI run) must not hide the review UI;
+    viewing the page heals the review payload and clears the running state."""
+    job_id = store.create("crash web", tiny=True)
+    runner.start(job_id)                                  # parked at research gate
+    state = store.load_state(job_id)
+    state["review"] = None                                # simulate lost mirror write
+    store.save_state(job_id, state)
+    store.register(job_id, status="running")              # simulate crashed CLI run
+    app.state.settings = settings                         # point endpoints at tmp jobs dir
+    c = TestClient(app)
+    j = c.get(f"/jobs/{job_id}/status").json()
+    assert j["running"] is False and j["review"]["stage"] == "research"
+    page = c.get(f"/jobs/{job_id}").text
+    assert "Approve & continue" in page and "pipeline is working" not in page
+    assert store.registry()["jobs"][job_id]["status"] == "review"
+    app.state.settings = None

@@ -7,6 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 class FactsSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     claims: list[dict] = Field(min_length=1, description="[{fact, source}]")
+    hooks: list[str] = Field(default_factory=list, description="candidate openings/angles")
+    misconceptions: list[str] = Field(default_factory=list, description='"MYTH: x — actually: y"')
+    analogies: list[str] = Field(default_factory=list)
     guardrails: list[str] = Field(default_factory=list)
     verified: bool = False
 
@@ -40,7 +43,14 @@ class ChordSeg(BaseModel):
     model_config = ConfigDict(extra="forbid")
     start: float = Field(ge=0)
     end: float = Field(gt=0)
-    name: Literal["Dm", "F", "Bb", "Gm", "A", "D"]
+    name: Literal["Dm", "F", "Bb", "Gm", "A", "D", "C", "G", "Am", "Em", "Cm", "Fm"]
+
+
+class VisionCheck(BaseModel):
+    """Verdict from the vision QA review of one rendered still."""
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    ok: bool = Field(alias="pass")
+    critique: str = ""
 
 
 class AudioSpec(BaseModel):

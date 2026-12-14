@@ -41,8 +41,7 @@
 </div>
 
 {% if running %}
-<div class="card"><span class="pill running">running</span> pipeline is working — this page polls every 2s.</div>
-<script>setTimeout(() => location.reload(), 2000);</script>
+<div class="card"><span class="pill running">running</span> pipeline is working — the page updates itself when it pauses (typing is never interrupted).</div>
 {% elif review %}
 <div class="card">
   <h3>Review: {{ review.title }} <small>(rev {{ review.revision }})</small>
@@ -110,6 +109,11 @@
 <div class="card"><span class="pill failed">error</span> <code>{{ state.error }}</code></div>
 {% endif %}
 
+<div id="refreshbar" style="display:none; margin:14px 0;" class="card">
+  <span class="pill review">update</span> the job state changed while you were typing.
+  <a href="#" onclick="location.reload(); return false;">Reload now</a> (unsaved text will be lost — submit your form first)
+</div>
+
 <div class="card">
   <h3>Rewind to a stage</h3>
   <form method="post" action="/jobs/{{ job_id }}/redo" class="row">
@@ -123,4 +127,40 @@
   </form>
   <p><small>re-runs that stage and re-opens every later review gate; approved stages keep their old artifacts until overwritten</small></p>
 </div>
+
+<script>
+(function () {
+  let dirty = false;
+  let lastSig = null;
+  document.addEventListener('input', () => { dirty = true; }, true);
+  document.addEventListener('submit', () => { dirty = false; }, true);
+  function editing() {
+    const a = document.activeElement;
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT')) return true;
+    return dirty;
+  }
+  function sig(j) {
+    return JSON.stringify([j.status, j.running, j.finished,
+                           j.review ? j.review.stage : null,
+                           j.review ? j.review.revision : null,
+                           j.review ? (j.review.feedback_note || null) : null,
+                           j.error || null, j.stage_statuses || {}]);
+  }
+  setInterval(async () => {
+    try {
+      const r = await fetch(location.pathname + '/status', {cache: 'no-store'});
+      if (!r.ok) return;
+      const j = await r.json();
+      const s = sig(j);
+      if (lastSig === null) { lastSig = s; return; }   // first sample: baseline only
+      if (s === lastSig) return;
+      if (editing()) {
+        document.getElementById('refreshbar').style.display = 'block';
+      } else {
+        location.reload();
+      }
+    } catch (e) { /* server busy or reloading — try again next tick */ }
+  }, 2000);
+})();
+</script>
 {% endblock %}

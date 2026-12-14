@@ -1,5 +1,6 @@
 """Review web app: dashboard + per-gate review pages over the same LangGraph state."""
 import json
+import logging
 import threading
 from pathlib import Path
 
@@ -18,6 +19,23 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "web"))
 _running: set[str] = set()
 
 
+class _ProactorNoiseFilter(logging.Filter):
+    """Drop the cosmetic WinError 10054 traceback asyncio logs on Windows when
+    browsers abort media/poll connections mid-stream (known proactor artifact)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if "_call_connection_lost" in record.getMessage():
+            return False
+        exc = record.exc_info
+        if exc and isinstance(exc[1], ConnectionResetError):
+            return False
+        return True
+
+
+for _name in ("asyncio", "uvicorn", "uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_name).addFilter(_ProactorNoiseFilter())
+
+
 def _settings():
     """Allow tests to override settings via app.state.settings."""
     if getattr(app.state, "settings", None) is not None:
@@ -31,6 +49,27 @@ def _store() -> JobStore:
 
 def _runner() -> Runner:
     return Runner(_store(), _settings())
+
+
+def _live_running(store: JobStore, job_id: str) -> bool:
+    """True only if a run is genuinely in flight (this process, or a CLI process
+    holding a fresh lock) — a stale 'running' registry entry must not hide the UI."""
+    if job_id in _running:
+        return True
+    reg = store.registry()["jobs"].get(job_id, {})
+    return reg.get("status") == "running" and store.is_locked(job_id)
+
+
+def _ensure_healed(job_id: str) -> None:
+    """Recover a crashed run: re-attach a pending gate review from the checkpoint
+    (fixing the registry), or mark the job interrupted if it died mid-stage."""
+    store = _store()
+    if job_id in _running or store.is_locked(job_id):
+        return
+    reg = store.registry()["jobs"].get(job_id, {})
+    if reg.get("status") != "running":
+        return
+    _runner().ensure_recovered(job_id)
 
 
 @app.get("/health")
@@ -60,6 +99,7 @@ def job_page(request: Request, job_id: str):
     store = _store()
     if not store.exists(job_id):
         raise HTTPException(404, "unknown job")
+    _ensure_healed(job_id)
     state = store.load_state(job_id)
     review = state.get("review")
     contents: dict[str, str] = {}
@@ -82,7 +122,7 @@ def job_page(request: Request, job_id: str):
         "review": review,
         "contents": contents,
         "still_files": still_files,
-        "running": job_id in _running,
+        "running": _live_running(store, job_id),
         "topic": state.get("topic", ""),
         "statuses": state.get("stage_statuses", {}),
         "artifacts": state.get("artifacts", {}),
@@ -107,10 +147,14 @@ def job_status(job_id: str):
     store = _store()
     if not store.exists(job_id):
         raise HTTPException(404, "unknown job")
+    _ensure_healed(job_id)
     state = store.load_state(job_id)
-    return {"status": store.registry()["jobs"].get(job_id, {}).get("status"),
+    reg_status = store.registry()["jobs"].get(job_id, {}).get("status")
+    running = _live_running(store, job_id)
+    return {"status": reg_status,
             "review": state.get("review"), "finished": bool(state.get("finished")),
-            "running": job_id in _running, "error": state.get("error"),
+            "running": running, "error": state.get("error"),
+            "stage_statuses": state.get("stage_statuses", {}),
             "artifacts": {k: v.get("path") for k, v in (state.get("artifacts") or {}).items()}}
 
 

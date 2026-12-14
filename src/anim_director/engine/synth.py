@@ -15,6 +15,12 @@ CHORDS: dict[str, list[float]] = {
     "Gm": [98.00, 116.54, 146.83],
     "A": [110.00, 138.59, 164.81],
     "D": [146.83, 185.00, 220.00],
+    "C": [130.81, 164.81, 196.00],
+    "G": [98.00, 123.47, 146.83],
+    "Am": [110.00, 130.81, 164.81],
+    "Em": [164.81, 196.00, 246.94],
+    "Cm": [130.81, 155.56, 196.00],
+    "Fm": [174.61, 207.65, 261.63],
 }
 
 _DEFAULT_GAIN = {"whoosh": 0.55, "thunder": 0.55, "zap": 0.35, "pop": 0.16,
@@ -29,13 +35,16 @@ def default_audio_spec(timings: dict, total: float) -> dict:
               {"start": total * 0.85, "end": total, "name": "D"}]
     cues: list[dict] = []
     starts = [s["t0"] for s in sentences]
+    n = len(starts)
     for i, st in enumerate(starts[1:], 1):
-        if i % 2 == 0 or i == len(starts) - 1:
+        if i % 2 == 0 or i == n - 1:
             cues.append({"type": "whoosh", "t": max(0.0, st - 0.20), "gain": 0.55, "pan": -0.2})
-    for s in sentences:
-        cues.append({"type": "thunder", "t": s["t0"] + 0.15, "gain": 0.5, "pan": 0.1})
-    cues.append({"type": "impact", "t": starts[-1], "gain": 0.6, "pan": 0.0})
-    cues.append({"type": "chime", "t": total - 1.9, "gain": 0.5, "pan": 0.0})
+        else:
+            cues.append({"type": "pop", "t": st + 0.05, "gain": 0.3, "pan": 0.15 * (-1) ** i})
+    if total > 2.5:
+        if n:
+            cues.append({"type": "impact", "t": starts[-1], "gain": 0.6, "pan": 0.0})
+        cues.append({"type": "chime", "t": total - 1.9, "gain": 0.5, "pan": 0.0})
     return {"chords": chords, "cues": cues, "duck_depth": 0.55, "pad_gain": 0.16, "pizz_gain": 0.32}
 
 
@@ -174,7 +183,10 @@ def build_mix(audio_spec: dict, vo_wav: Path, out_wav: Path, total: float,
 
     # voiceover
     with wave.open(str(vo_wav), "rb") as w:
+        n_ch = w.getnchannels()
         vo = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    if n_ch > 1:  # a manually supplied VO may be stereo — fold to mono
+        vo = vo.reshape(-1, n_ch).mean(axis=1)
     vo = _hp(vo, 90, sr)
     vo = np.tanh(vo * 1.5) / np.tanh(1.5)
     vo = vo / (np.max(np.abs(vo)) + 1e-9) * 0.9

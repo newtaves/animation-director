@@ -1,24 +1,25 @@
 """Stage node factories. Each node produces artifacts, records hashes, and clears flags."""
 import json
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import Settings
-from ..engine.catalog import SceneSpec, merge_palette, normalize_spec
-from ..engine.qa import check_stills
-from ..engine.renderer import Renderer
+from ..engine.catalog import DEFAULT_PALETTE, Scene, SceneSpec, merge_palette, normalize_spec
+from ..engine.qa import check_stills, vision_check_still
+from ..engine.renderer import Renderer, dry_run_scene
 from ..engine.synth import build_mix
 from ..engine.timing import build_voice_track
 from ..llm import LLMClient
-from ..prompts import (AUDIO_SYSTEM, FACTS_SYSTEM, QA_SYSTEM, SCRIPT_SYSTEM,
-                       STORYBOARD_SYSTEM, audio_user, facts_user,
-                       qa_user, script_revise_user, script_user,
-                       storyboard_user)
+from ..prompts import (AUDIO_SYSTEM, RESEARCH_SYSTEM, SCENE_REPAIR_SYSTEM,
+                       SCRIPT_SYSTEM, STORYBOARD_SYSTEM, audio_user, facts_user,
+                       scene_repair_user, script_revise_user, script_user,
+                       storyboard_repair_user, storyboard_user)
 from ..state import JobState
 from ..store import JobStore
-from ..utils import STAGE_ORDER
-from .schemas import AudioSpec, FactsSpec, QaReport, ScriptSpec
+from ..utils import STAGE_ORDER, console
+from .schemas import AudioSpec, FactsSpec, ScriptSpec
 
 PRIMARY_ARTIFACT = {"research": "facts", "script": "script", "voice": "words",
                     "storyboard": "scene_spec", "audio": "audio_spec",
@@ -64,15 +65,45 @@ def _save_prev(state: JobState, name: str, path: Path) -> None:
 
 
 # ---------------- web search ----------------
-def web_search(topic: str, n: int = 6) -> list[dict]:
+# The researcher works from several angles, not one raw-topic query: surprise
+# material, myths to bust, mechanism, and relatable comparisons for the writer.
+SEARCH_ANGLES = [
+    "{t} surprising facts",
+    "{t} misconceptions myths",
+    "how does {t} work explained",
+    "{t} size comparison everyday objects",
+]
+
+
+def web_search(topic: str, per_query: int = 5) -> list[dict]:
+    rows: list[dict] = []
+    seen: set[str] = set()
+    # rotate engines across retries: the default backend throttles bursts, but
+    # google/yahoo stay reachable (verified live during a duckduckgo block)
+    backends = ("auto", "google", "yahoo")
     try:
         from ddgs import DDGS
         with DDGS() as d:
-            rows = d.text(topic, max_results=n) or []
-        return [{"title": r.get("title", ""), "body": r.get("body", ""), "url": r.get("href", "")}
-                for r in rows]
+            for angle in SEARCH_ANGLES:
+                q = angle.format(t=topic)
+                found = None
+                for backend in backends:
+                    try:
+                        found = d.text(q, max_results=per_query, backend=backend) or []
+                        break
+                    except Exception:  # noqa: BLE001 — throttled/empty engine, try the next
+                        time.sleep(1.5)
+                time.sleep(0.75)  # pace queries so we do not trigger throttling
+                for r in found or []:
+                    url = r.get("href", "")
+                    if not url or url in seen:
+                        continue
+                    seen.add(url)
+                    rows.append({"title": r.get("title", ""), "body": r.get("body", ""),
+                                 "url": url, "query": q})
     except Exception:  # noqa: BLE001 — offline is fine, facts get flagged unverified
         return []
+    return rows
 
 
 # ---------------- stage nodes ----------------
@@ -86,7 +117,7 @@ def make_research(d: Deps):
             facts = FactsSpec.model_validate(json.loads(path.read_text(encoding="utf-8")))
         else:
             snippets = web_search(topic)
-            facts = d.llm.complete_json(FACTS_SYSTEM, facts_user(topic, snippets), FactsSpec)
+            facts = d.llm.complete_json(RESEARCH_SYSTEM, facts_user(topic, snippets), FactsSpec)
             _save_prev(state, "facts", path)
         path.write_text(json.dumps(facts.model_dump(), indent=1, ensure_ascii=False), encoding="utf-8")
         return {"facts": facts.model_dump(),
@@ -186,6 +217,28 @@ def make_storyboard(d: Deps):
             spec = d.llm.complete_json(STORYBOARD_SYSTEM, user, SceneSpec)
         norm = normalize_spec(spec)
         merge_palette(norm)
+        # self-healing dry-run: never let broken scene code reach render_video.
+        # retry up to 3 times, feeding the exact dry-run errors back to the LLM.
+        pal = dict(norm.get("palette") or DEFAULT_PALETTE)
+        for repair in range(4):
+            errors = []
+            for i, sc in enumerate(norm["scenes"]):
+                try:
+                    dry_run_scene(sc, pal)
+                except Exception as exc:  # noqa: BLE001 — collected and fed back
+                    errors.append(f"Scene {i} failed dry-run: {type(exc).__name__}: {exc}")
+            if not errors or repair == 3:
+                if errors:
+                    console.print("[red]storyboard:[/red] scenes still failing dry-run "
+                                  "after 3 repairs — renderer will fall back to generic "
+                                  "for those scenes")
+                break
+            console.print(f"[yellow]storyboard dry-run:[/yellow] {len(errors)} scene(s) "
+                          f"failed — repair attempt {repair + 1}/3")
+            user = storyboard_repair_user(topic, sentences, total, norm, errors)
+            spec = d.llm.complete_json(STORYBOARD_SYSTEM, user, SceneSpec)
+            norm = normalize_spec(spec)
+            merge_palette(norm)
         path = d.store.artifact_path(job, "scene_spec.json")
         _save_prev(state, "scene_spec", path)
         path.write_text(json.dumps(norm, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -278,6 +331,23 @@ def make_render(d: Deps):
     return render
 
 
+def _scene_index(scenes: list[dict], t: float) -> int:
+    idx = 0
+    for i, sc in enumerate(scenes):
+        if sc["start"] <= t:
+            idx = i
+    return idx
+
+
+def _sentence_for(sentences: list[dict], t: float) -> str:
+    for s in sentences:
+        if s.get("t0", 0) <= t < s.get("t1", 0) or (s.get("t1", 0) == s.get("t0", 0) and abs(s.get("t0", 0) - t) < 1e-6):
+            return s.get("text", "")
+    if not sentences:
+        return ""
+    return min(sentences, key=lambda s: abs(s.get("t0", 0) - t)).get("text", "")
+
+
 def make_qa(d: Deps):
     def qa(state: JobState) -> dict:
         if _skipped(state, "qa"):
@@ -285,25 +355,92 @@ def make_qa(d: Deps):
         job = state["job_id"]
         manifest = json.loads((d.store.artifacts_dir(job) / "stills" / "manifest.json").read_text())
         still_paths = [d.store.artifacts_dir(job) / "stills" / f for f in manifest["files"]]
-        w, h, _ = d.settings.dims(state.get("tiny", False))
-        det = check_stills(still_paths, w, h)
-        report = {"verdict": "pass" if det["ok"] else "fix",
-                  "summary": "deterministic checks only", "issues": det["issues"],
-                  "deterministic": det}
+        w, h, fps = d.settings.dims(state.get("tiny", False))
+        cap_texts = [s.get("text", "") for s in ((state.get("script") or {}).get("sentences") or [])]
+        det = check_stills(still_paths, w, h, captions=cap_texts)
+
+        # per-scene vision QA + targeted auto-repair (best-effort, bounded)
         vision_failed = None
-        if d.settings.qa_vision and not state.get("tiny", False):
+        repairs: list[dict] = []
+        remaining: list[tuple] = []
+        spec = state.get("scene_spec") or {}
+        scenes = spec.get("scenes") or []
+        sentences = (state.get("timings") or {}).get("sentences") or []
+        r = None
+        if d.settings.qa_vision and scenes and still_paths:
             try:
-                triage = d.llm.complete_json(
-                    QA_SYSTEM, qa_user(det, manifest["files"], (state.get("script") or {}).get("title", "")),
-                    QaReport, images=still_paths)
-                issues = det["issues"] + [i.model_dump() for i in triage.issues]
-                verdict = "pass" if (det["ok"] and triage.verdict == "pass") else "fix"
-                report = {"verdict": verdict, "summary": triage.summary, "issues": issues,
-                          "deterministic": det}
+                r = Renderer(spec, (state.get("timings") or {}).get("words", []), w, h, fps)
+                stills_dir = d.store.artifacts_dir(job) / "stills"
+                check_idx = list(range(len(still_paths)))  # round 1: every still
+                for round_no in range(2):  # cap: 2 repair rounds, then ship
+                    failures = []
+                    for k in check_idx:
+                        t_mid, spath = manifest["times"][k], still_paths[k]
+                        scene_idx = _scene_index(scenes, t_mid)
+                        if scene_idx >= len(scenes):
+                            continue
+                        try:
+                            vis = vision_check_still(d.llm, spath, _sentence_for(sentences, t_mid))
+                        except Exception as exc:  # noqa: BLE001 — one bad call must not kill QA
+                            if not vision_failed:
+                                vision_failed = str(exc)[:120]
+                            continue
+                        det_notes = [i["note"] for i in det["issues"]
+                                     if i["still"] == spath.name and i["severity"] == "high"]
+                        if vis["pass"] and not det_notes:
+                            continue
+                        critique = vis["critique"] or "; ".join(det_notes)
+                        failures.append((k, scene_idx, spath, _sentence_for(sentences, t_mid), critique))
+                    remaining = failures
+                    if not failures:
+                        break
+                    console.print(f"[yellow]vision QA:[/yellow] {len(failures)} scene(s) "
+                                  f"failed — repair round {round_no + 1}/2")
+                    check_idx = []
+                    for k, scene_idx, spath, sent, critique in failures:
+                        try:
+                            fixed = d.llm.complete_json(
+                                SCENE_REPAIR_SYSTEM, scene_repair_user(sent, scenes[scene_idx], critique), Scene)
+                            nd = fixed.model_dump()
+                            nd["start"] = scenes[scene_idx]["start"]   # never shift cuts
+                            nd["end"] = scenes[scene_idx]["end"]
+                            dry_run_scene(nd, spec.get("palette") or {})
+                        except Exception as exc:  # noqa: BLE001 — one bad repair shouldn't kill QA
+                            repairs.append({"scene": scene_idx, "ok": False,
+                                            "error": str(exc)[:160]})
+                            continue
+                        scenes[scene_idx] = nd
+                        r.render_still(manifest["times"][k], spath)
+                        manifest["sha256"][k] = d.store.record_artifact(
+                            state, f"still_{k}", spath)["sha256"]
+                        repairs.append({"scene": scene_idx, "ok": True, "still": spath.name,
+                                        "critique": critique[:200]})
+                        check_idx.append(k)  # re-check only the repaired stills
+                    det = check_stills(still_paths, w, h, captions=cap_texts)
+                if repairs:
+                    manifest_path = stills_dir / "manifest.json"
+                    manifest_path.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+                    spec_path = d.store.artifact_path(job, "scene_spec.json")
+                    _save_prev(state, "scene_spec", spec_path)
+                    spec_path.write_text(json.dumps(spec, indent=1, ensure_ascii=False),
+                                         encoding="utf-8")
+                    r.render_video(d.store.artifact_path(job, "silent.mp4"), d.settings.ffmpeg)
             except Exception as exc:  # noqa: BLE001 — vision QA is best-effort
                 vision_failed = str(exc)[:120]
-        if vision_failed:
-            report["summary"] = f"deterministic only (vision QA unavailable: {vision_failed})"
+
+        still_broken = bool(remaining) or any(not rp.get("ok") for rp in repairs)
+        verdict = "pass" if det["ok"] and not still_broken else "fix"
+        if repairs:
+            ok_repairs = sum(1 for rp in repairs if rp.get("ok"))
+            summary = (f"deterministic + vision QA; auto-repaired {ok_repairs}/{len(repairs)} "
+                       f"scene(s) in place"
+                       + (f"; {len(remaining)} scene(s) still failing after cap" if remaining else ""))
+        elif vision_failed:
+            summary = f"deterministic only (vision QA unavailable: {vision_failed})"
+        else:
+            summary = "deterministic + vision QA passed" if d.settings.qa_vision else "deterministic checks only"
+        report = {"verdict": verdict, "summary": summary, "issues": det["issues"],
+                  "repairs": repairs, "deterministic": det}
         path = d.store.artifact_path(job, "qa_report.json")
         path.write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
 
@@ -312,10 +449,18 @@ def make_qa(d: Deps):
                      "artifacts": _artifact_entry(state, d.store, "qa_report", path),
                      "stage_statuses": {"qa": "needs_review"},
                      "feedback": None, "review": None, "manual_edit": False}
+        if repairs:
+            out["scene_spec"] = spec
+            out["artifacts"]["scene_spec"] = d.store.record_artifact(
+                state, "scene_spec", d.store.artifact_path(job, "scene_spec.json"))
+            out["artifacts"]["silent"] = d.store.record_artifact(
+                state, "silent", d.store.artifact_path(job, "silent.mp4"))
         revs = dict(state.get("revisions") or {})
         if report["verdict"] == "fix" and revs.get("storyboard", 0) < d.settings.max_revisions:
             notes = "\n".join(f"- [{i.get('severity')}] {i.get('still','')}: {i.get('note','')}"
                               for i in report["issues"][:8])
+            notes += "\n".join(f"- [vision] scene {rp.get('scene')}: {rp.get('critique') or rp.get('error', '')}"
+                               for rp in repairs[-4:])
             out["feedback"] = ("QA found these visual problems; adjust the scene layout/labels to fix "
                                f"them (shorten or move offending text):\n{notes}")
             revs["storyboard"] = revs.get("storyboard", 0) + 1

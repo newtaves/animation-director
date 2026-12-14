@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     # LLM (Fireworks AI)
     fireworks_api_key: str = ""
     fireworks_model: str = "accounts/fireworks/models/glm-5p3-flash"
+    vision_model: str = "accounts/fireworks/models/llama4-maverick-instruct-basic"
     fireworks_temperature: float = 0.7
     fireworks_max_tokens: int = 65536
     fireworks_top_k: int = 40
