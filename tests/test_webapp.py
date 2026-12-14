@@ -8,10 +8,12 @@ from anim_director.webapp import app
 
 
 @pytest.fixture
-def client(runner, store, settings):
+def client(runner, store, settings, monkeypatch):
     from anim_director.webapp import app
     app.state.settings = settings  # point web endpoints at the tmp jobs dir
-    job_id = store.create("web fixture", tiny=True)
+    # keep web tests off the real network: research retries throttled ddgs backends
+    monkeypatch.setattr("anim_director.nodes.stages.web_search", lambda t, per_query=5, **kw: [])
+    job_id = store.create("web fixture", tiny=True, auto="none")
     runner.start(job_id)
     yield TestClient(app), job_id
     app.state.settings = None
@@ -49,7 +51,7 @@ def test_redo_via_web(client):
     c, job_id = client
     r = c.post(f"/jobs/{job_id}/redo", data={"stage": "research", "feedback": "redo it"})
     assert r.status_code == 200  # redirect followed
-    for _ in range(60):
+    for _ in range(240):
         time.sleep(0.25)
         if not c.get(f"/jobs/{job_id}/status").json()["running"]:
             break
@@ -65,7 +67,7 @@ def test_feedback_and_finish_via_web(client):
     c, job_id = client
     r = c.post(f"/jobs/{job_id}/action", data={"action": "feedback", "feedback": "add claims"})
     assert r.status_code == 200  # redirect followed
-    for _ in range(60):
+    for _ in range(240):
         time.sleep(0.25)
         if not c.get(f"/jobs/{job_id}/status").json()["running"]:
             break
@@ -76,7 +78,7 @@ def test_feedback_and_finish_via_web(client):
         if j["finished"]:
             break
         c.post(f"/jobs/{job_id}/action", data={"action": "approve"})
-        for _ in range(120):
+        for _ in range(240):
             time.sleep(0.25)
             if not c.get(f"/jobs/{job_id}/status").json()["running"]:
                 break
@@ -88,7 +90,7 @@ def test_feedback_and_finish_via_web(client):
 def test_crashed_run_recovers_on_page_view(runner, store, settings):
     """Registry stuck at 'running' (crashed CLI run) must not hide the review UI;
     viewing the page heals the review payload and clears the running state."""
-    job_id = store.create("crash web", tiny=True)
+    job_id = store.create("crash web", tiny=True, auto="none")
     runner.start(job_id)                                  # parked at research gate
     state = store.load_state(job_id)
     state["review"] = None                                # simulate lost mirror write

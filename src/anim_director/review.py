@@ -1,25 +1,30 @@
 """Review payloads shown to the human at each gate (CLI and web render these)."""
+import json
 from pathlib import Path
 
 STAGE_ARTIFACTS = {
     "research": [("facts", "json")],
     "script": [("script", "json")],
     "voice": [("vo", "audio"), ("words", "json"), ("sentences", "json")],
+    "shot_list": [("shot_plan", "json")],
     "storyboard": [("scene_spec", "json")],
     "audio": [("audio_spec", "json"), ("mix", "audio")],
-    "render": [("stills", "images"), ("silent", "video")],
-    "qa": [("qa_report", "json")],
-    "mux": [("final", "video")],
+    "render": [("stills", "images")],
+    "qa": [("qa_report", "json"), ("stills", "images")],
+    "encode": [("silent", "video")],
+    "mux": [("final", "video"), ("mux_check", "json")],
 }
 
 STAGE_TITLES = {
     "research": "Research — story material for the writer",
     "script": "Script — narration text",
     "voice": "Voiceover — audio + word timings",
-    "storyboard": "Storyboard — scene spec",
+    "shot_list": "Shot list — visual plan",
+    "storyboard": "Storyboard — scene code (internal)",
     "audio": "Sound — music + SFX cues",
-    "render": "Render — stills + silent video",
-    "qa": "QA — visual check report",
+    "render": "Render — stills",
+    "qa": "Visuals — vision critique + stills",
+    "encode": "Encode — silent video",
     "mux": "Final — deliverable MP4",
 }
 
@@ -60,17 +65,21 @@ def _preview_voice(state) -> str:
 
 def _preview_storyboard(state) -> str:
     sp = state.get("scene_spec") or {}
-    out = [f"total: {sp.get('total', 0):.2f}s   scenes: {len(sp.get('scenes', []))}   whips: {sp.get('whips', [])}"]
-    for sc in sp.get("scenes", []):
-        if sc.get("type") == "generic":
-            els = ", ".join(e.get("type", "?") for e in sc.get("elements", []))
-            out.append(f"{sc['start']:6.2f}-{sc['end']:6.2f}  generic[{sc.get('bg', 'flat')}]  {els}")
-            if sc.get("header"):
-                out.append(f"            header: {sc['header']}")
+    plan = (state.get("shot_plan") or {}).get("scenes") or []
+    briefs = {i: p.get("brief", "") for i, p in enumerate(plan)}
+    out = [f"total: {sp.get('total', 0):.2f}s   scenes: {len(sp.get('scenes', []))}   "
+           f"whips: {sp.get('whips', [])}"]
+    for i, sc in enumerate(sp.get("scenes", [])):
+        kind = "generic" if sc.get("type") == "generic" else "custom"
+        lines = sc.get("code", "").count("\n") + 1 if kind == "custom" else ""
+        line = f"{sc['start']:6.2f}-{sc['end']:6.2f}  {kind:<7} bg={sc.get('bg', 'flat'):<9}"
+        if kind == "generic":
+            line += " elements=" + ", ".join(e.get("type", "?") for e in sc.get("elements", []))
         else:
-            key_params = {k: v for k, v in (sc.get("params") or {}).items()
-                          if k in ("title", "label", "header", "chip", "kicker", "tag", "note", "lines")}
-            out.append(f"{sc['start']:6.2f}-{sc['end']:6.2f}  {sc['type']:<16} {key_params}")
+            line += f" code={lines} lines"
+        if i in briefs:
+            line += f"   brief: {briefs[i]}"
+        out.append(line)
     return "\n".join(out)
 
 
@@ -95,23 +104,30 @@ def _preview_render(state, store, job_id) -> str:
         import json as _j
         m = _j.loads(Path(arts["stills"]["path"]).read_text())
         lines.append(f"stills: {', '.join(m['files'])}")
-    if "silent" in arts:
-        lines.append(f"silent video: {arts['silent']['path']}")
+        lines.append("(video encoding happens after QA passes)")
     return "\n".join(lines)
 
 
 def _preview_qa(state) -> str:
     q = state.get("qa_report") or {}
-    out = [f"verdict: {q.get('verdict')} — {q.get('summary', '')}"]
+    out = [f"verdict: {q.get('verdict')} (round {q.get('round', 0)}) — {q.get('summary', '')}"]
     for i in q.get("issues", [])[:12]:
-        out.append(f"• [{i.get('severity', '?')}] {i.get('still', '')}: {i.get('note', '')}")
+        out.append(f"• scene {i.get('scene')} [{i.get('scope', 'code')}] {i.get('instruction', '')}")
+    out.append("review the stills below — approve to encode the video, or revise a scene "
+               "(code tweak / new concept)")
     return "\n".join(out)
 
 
 def _preview_final(state) -> str:
     arts = state.get("artifacts") or {}
     e = arts.get("final") or {}
-    return f"deliverable: {e.get('path', '?')}"
+    out = [f"deliverable: {e.get('path', '?')}"]
+    chk = arts.get("mux_check")
+    if chk:
+        c = json.loads(Path(chk["path"]).read_text(encoding="utf-8"))
+        out.append(f"A/V gate: delta {c['delta_s']:+.2f}s, loudness {c['lufs']} LUFS, "
+                   f"mix peak {c['mix_peak']}")
+    return "\n".join(out)
 
 
 def build_payload(stage: str, state: dict, store, job_id: str) -> dict:
@@ -140,5 +156,7 @@ def build_payload(stage: str, state: dict, store, job_id: str) -> dict:
                       for n, k in STAGE_ARTIFACTS[stage] if n in arts],
         "preview": preview,
         "previous": prev,
-        "options": ["approve", "feedback", "manual"] + (["skip"] if stage in ("research", "qa") else []),
+        "options": ["approve", "feedback", "manual"]
+        + (["skip"] if stage in ("research", "qa") else [])
+        + (["revise"] if stage == "qa" else []),
     }

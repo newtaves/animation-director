@@ -1,4 +1,5 @@
 """anim — CLI for the anim-director pipeline."""
+import json
 import os
 import shutil
 import subprocess
@@ -24,11 +25,13 @@ def _store() -> JobStore:
 
 
 @app.command()
-def new(topic: str, tiny: bool = typer.Option(False, help="fast low-res pipeline")):
+def new(topic: str, tiny: bool = typer.Option(False, help="fast low-res pipeline"),
+        auto: str = typer.Option(None, help="gates to auto-approve: all | none | comma list "
+                                            "(default: research,voice,audio,render)")):
     """Create a job and run the pipeline until the first review gate."""
     from .runner import Runner
     store = _store()
-    job_id = store.create(topic, tiny=tiny)
+    job_id = store.create(topic, tiny=tiny, auto=auto)
     console.print(f"[bold green]job created[/bold green] {job_id}")
     Runner(store, get_settings()).start(job_id)
     _print_status(store, job_id)
@@ -158,7 +161,8 @@ def _print_status(store: JobStore, job_id: str) -> None:
     statuses = state.get("stage_statuses", {})
     artifacts = state.get("artifacts", {})
     for stage in STAGE_ORDER:
-        arts = ", ".join(a for a, v in artifacts.items() if a.startswith(stage))
+        from .review import STAGE_ARTIFACTS
+        arts = ", ".join(n for n, _k in STAGE_ARTIFACTS.get(stage, []) if n in artifacts)
         table.add_row(stage, statuses.get(stage, "-"), arts or "-")
     console.print(table)
     review = state.get("review")
@@ -167,6 +171,59 @@ def _print_status(store: JobStore, job_id: str) -> None:
                       f"-> [bold]anim resume {job_id}[/bold] or the web app")
     if state.get("finished"):
         console.print(f"[bold green]finished:[/bold green] {artifacts.get('final', {}).get('path', '')}")
+
+
+@app.command()
+def telemetry(job_id: str,
+              calls: int = typer.Option(0, help="list the last N LLM calls"),
+              tail: int = typer.Option(0, help="dump the last N raw events as JSON")):
+    """Per-stage timings, LLM usage, tokens and estimated cost for a job."""
+    from . import telemetry as T
+    store = _store()
+    if not store.exists(job_id):
+        console.print(f"[red]unknown job {job_id}[/red]")
+        raise typer.Exit(1)
+    s = get_settings()
+    events = T.read_events(store.dir(job_id))
+    if not events:
+        console.print("no telemetry recorded for this job yet")
+        return
+    summ = T.summarize(events, s.price_input_per_m, s.price_output_per_m)
+
+    stage_table = Table(title="stage time", show_header=True)
+    stage_table.add_column("stage")
+    stage_table.add_column("seconds", justify="right")
+    for stage, secs in summ["stage_seconds"].items():
+        stage_table.add_row(stage, f"{secs:.1f}")
+    console.print(stage_table)
+
+    token_line = (f"tokens: in={summ['input_tokens'] or 0:,} out={summ['output_tokens'] or 0:,}"
+                  f" total={summ['total_tokens'] or 0:,}")
+    if summ["cost_est"] is not None:
+        token_line += f"   est. cost: ${summ['cost_est']:.4f}"
+    else:
+        token_line += "   (set PRICE_INPUT_PER_M / PRICE_OUTPUT_PER_M for $ estimates)"
+    console.print(f"[bold]LLM calls:[/bold] {summ['llm_calls']} "
+                  f"({summ['llm_errors']} errored)   {token_line}")
+    by_stage = ", ".join(f"{k}: {v}" for k, v in summ["llm_calls_by_stage"].items())
+    if by_stage:
+        console.print(f"[dim]calls by stage — {by_stage}[/dim]")
+    console.print(f"[dim]raw captures: {store.dir(job_id) / 'llm_calls'}[/dim]")
+
+    if calls:
+        llm_events = [e for e in events if e.get("kind") == "llm"][-calls:]
+        t = Table(title=f"last {len(llm_events)} LLM calls", show_header=True)
+        for col in ("time", "stage", "schema", "att", "s", "in tok", "out tok", "capture"):
+            t.add_column(col)
+        for e in llm_events:
+            t.add_row(e["ts"][11:19], e.get("stage", "?"), e.get("schema", "?"),
+                      str(e.get("attempt", 0)), f"{e.get('duration_s', 0):.1f}",
+                      str(e.get("input_tokens") or "-"), str(e.get("output_tokens") or "-"),
+                      e.get("capture", ""))
+        console.print(t)
+    if tail:
+        for e in events[-tail:]:
+            console.print_json(json.dumps(e, ensure_ascii=False))
 
 
 @app.command()
@@ -203,6 +260,10 @@ def doctor():
             add(f"import {modname}", False, str(exc)[:80])
     add("FIREWORKS_API_KEY set", bool(s.fireworks_api_key), "in anim-director/.env or env")
     add("FIREWORKS_MODEL set", bool(s.fireworks_model), s.fireworks_model)
+    add("TAVILY_API_KEY set (web research)", bool(s.tavily_api_key),
+        "in anim-director/.env or env (falls back to ddgs when unset)")
+    add("EXA_API_KEY set (search backup)", bool(s.exa_api_key),
+        "optional; used when Tavily fails")
     try:
         import rapidocr_onnxruntime  # noqa: F401
         add("import rapidocr (OCR QA)", True)

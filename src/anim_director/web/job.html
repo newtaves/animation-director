@@ -1,6 +1,6 @@
 {% extends "_base.html" %}
 {% block content %}
-<p><a href="/">← all jobs</a></p>
+<p><a href="/">← all jobs</a> · <a href="/jobs/{{ job_id }}/telemetry">telemetry (timings, tokens, cost)</a></p>
 <h2>{{ topic[:70] }} <small>{{ job_id }}</small></h2>
 
 <div class="card">
@@ -69,6 +69,19 @@
     </form>
     {% endif %}
   </div>
+
+  {% if review.can_revise %}
+  <h3 style="margin-top:18px;">Revise specific scenes</h3>
+  <p><small><code>tweak_code</code> = same idea, fix the drawing. <code>replace_concept</code> = new idea for that scene.
+  Only the listed scenes are rewritten; passing scenes keep their code.</small></p>
+  <form method="post" action="/jobs/{{ job_id }}/action">
+    <input type="hidden" name="action" value="revise">
+    <textarea name="edits" rows="6" style="width:100%; padding:9px; border-radius:8px; border:1px solid #2a2534; background:#1d1a26; color:#eee; font-family:monospace;">[
+  {"scene": 0, "mode": "tweak_code", "instruction": "move the character up; it overlaps the caption"}
+]</textarea>
+    <div class="row" style="margin-top:8px;"><button class="secondary">Send revisions</button></div>
+  </form>
+  {% endif %}
 </div>
 
 {% for a in review.artifacts if a.kind == 'json' %}

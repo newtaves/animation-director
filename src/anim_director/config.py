@@ -17,11 +17,21 @@ class Settings(BaseSettings):
     # LLM (Fireworks AI)
     fireworks_api_key: str = ""
     fireworks_model: str = "accounts/fireworks/models/glm-5p3-flash"
-    vision_model: str = "accounts/fireworks/models/llama4-maverick-instruct-basic"
+    # GLM 5.3 Flash is multimodal: vision QA (still-frame review) uses the same model
+    # by default. Override with VISION_MODEL if you want a dedicated vision model.
+    vision_model: str = "accounts/fireworks/models/glm-5p3-flash"
     fireworks_temperature: float = 0.7
     fireworks_max_tokens: int = 65536
     fireworks_top_k: int = 40
     llm_timeout: int = 420
+
+    # Research web search. Tavily is used whenever a key is present (fast, LLM-ready
+    # snippets); Exa is the second choice; keyless ddgs scraping is the last resort.
+    # Set TAVILY_API_KEY / EXA_API_KEY in the environment or anim-director/.env.
+    # ANIM_SEARCH_OFFLINE=1 disables search.
+    tavily_api_key: str = ""
+    tavily_search_depth: str = "basic"
+    exa_api_key: str = ""
 
     # Storage
     jobs_dir: Path = PROJECT_DIR / "jobs"
@@ -45,13 +55,22 @@ class Settings(BaseSettings):
 
     # HITL
     max_revisions: int = 3
+    # gates that auto-approve by default (review fatigue relief). Stages NOT listed
+    # here always pause for a human: script, qa (visuals), mux (final).
+    # "all" and "none" are accepted too; a job can override via `anim new --auto`.
+    auto_approve: str = "research,voice,audio,render"
     web_host: str = "127.0.0.1"
     web_port: int = 8765
     lock_stale_seconds: int = 1800
 
-    # QA
-    qa_vision: bool = True
-    qa_still_count: int = 6
+    # QA: vision critic looks at one still per scene; failures loop back to the
+    # owning stage (shot_list for concept fixes, storyboard for code fixes).
+    qa_max_rounds: int = 3
+
+    # Telemetry cost estimation ($ per 1M tokens). Set to your Fireworks plan's
+    # rates to get cost estimates in `anim telemetry` (0 = tokens only, no $).
+    price_input_per_m: float = 0.0
+    price_output_per_m: float = 0.0
 
     def dims(self, tiny: bool) -> tuple[int, int, int]:
         if tiny:

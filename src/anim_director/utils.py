@@ -9,7 +9,8 @@ from rich.console import Console
 
 console = Console()
 
-STAGE_ORDER = ["research", "script", "voice", "storyboard", "audio", "render", "qa", "mux"]
+STAGE_ORDER = ["research", "script", "voice", "shot_list", "storyboard", "audio",
+               "render", "qa", "encode", "mux"]
 
 
 def sha256_file(path: Path) -> str:

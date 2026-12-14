@@ -60,6 +60,26 @@ def test_fake_map_short_circuits(settings):
     assert out.claims and out.verified is True
 
 
+def test_fake_vision_call_records_telemetry(settings, tmp_path):
+    """Regression: the fake vision path once called record_llm without the `error`
+    arg, which made every fake-mode vision QA fail and fall back to deterministic
+    only. The vision path must record telemetry cleanly."""
+    from anim_director import telemetry as T
+    from anim_director.llm import LLMClient, fake_llm_map
+    from anim_director.nodes.schemas import VisionCheck
+
+    T.bind_job(tmp_path)
+    try:
+        client = LLMClient(settings, fake_map=fake_llm_map())
+        out = client.complete_vision_json("sys", "a sentence", "b64img", VisionCheck)
+        assert out.ok is True and out.critique == ""
+        events = T.read_events(tmp_path)
+        assert any(e["kind"] == "llm" and e["schema"] == "VisionCheck"
+                   and e["stage"] == "qa" and e["ok"] for e in events)
+    finally:
+        T.unbind_job()
+
+
 def test_real_fireworks_ping(settings):
     """Integration: a real (cheap) call to Fireworks. Skipped without an API key."""
     if not settings.fireworks_api_key:

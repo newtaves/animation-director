@@ -4,6 +4,7 @@ from pathlib import Path
 
 os.environ["ANIM_FAKE_LLM"] = "1"
 os.environ["ANIM_FAKE_TTS"] = "1"
+os.environ["ANIM_SEARCH_OFFLINE"] = "1"  # tests never hit Tavily/ddgs or spend credits
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 import pytest
@@ -13,7 +14,7 @@ from anim_director.config import Settings
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
-    s = Settings(jobs_dir=tmp_path / "jobs", qa_vision=False, lock_stale_seconds=5)
+    s = Settings(jobs_dir=tmp_path / "jobs", lock_stale_seconds=5)
     return s
 
 

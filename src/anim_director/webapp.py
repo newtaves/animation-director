@@ -158,6 +158,20 @@ def job_status(job_id: str):
             "artifacts": {k: v.get("path") for k, v in (state.get("artifacts") or {}).items()}}
 
 
+@app.get("/jobs/{job_id}/telemetry")
+def job_telemetry(job_id: str):
+    """Telemetry summary: stage timings, LLM calls, tokens, est. cost."""
+    from . import telemetry as T
+    store = _store()
+    if not store.exists(job_id):
+        raise HTTPException(404, "unknown job")
+    s = _settings()
+    events = T.read_events(store.dir(job_id))
+    return {"summary": T.summarize(events, s.price_input_per_m, s.price_output_per_m),
+            "events": len(events),
+            "llm_calls": [e for e in events if e.get("kind") == "llm"][-50:]}
+
+
 def _run_async(job_id: str, fn):
     """Run a graph mutation in a background thread; job page polls /status."""
     _running.add(job_id)
@@ -182,7 +196,8 @@ def _act(job_id: str, decision: dict):
 
 
 @app.post("/jobs/{job_id}/action")
-def action(job_id: str, action: str = Form(...), feedback: str = Form("")):
+def action(job_id: str, action: str = Form(...), feedback: str = Form(""),
+           edits: str = Form("")):
     store = _store()
     if not store.exists(job_id):
         raise HTTPException(404, "unknown job")
@@ -193,6 +208,23 @@ def action(job_id: str, action: str = Form(...), feedback: str = Form("")):
     decisions = {"approve": {"action": "approve"}, "skip": {"action": "skip"},
                  "feedback": {"action": "feedback", "feedback": feedback.strip()},
                  "manual": {"action": "manual"}}
+    if action == "revise":
+        try:
+            parsed = json.loads(edits)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(400, f"edits must be valid JSON: {exc}")
+        if not isinstance(parsed, list) or not parsed:
+            raise HTTPException(400, "edits must be a non-empty JSON list")
+        clean = []
+        for e in parsed:
+            if not isinstance(e, dict) or "scene" not in e or "instruction" not in e:
+                raise HTTPException(400, "each edit needs scene + instruction")
+            mode = e.get("mode", "tweak_code")
+            if mode not in ("tweak_code", "replace_concept"):
+                raise HTTPException(400, f"unknown mode {mode!r}")
+            clean.append({"scene": int(e["scene"]), "mode": mode,
+                          "instruction": str(e["instruction"])})
+        decisions["revise"] = {"action": "revise", "edits": clean}
     if action not in decisions:
         raise HTTPException(400, f"unknown action {action}")
     _run_async(job_id, lambda: _act(job_id, decisions[action]))
@@ -228,7 +260,9 @@ def artifact(job_id: str, name: str):
 
 @app.get("/jobs/{job_id}/still/{fname}")
 def still_file(job_id: str, fname: str):
-    if "/" in fname or "\\" in fname or not fname.startswith("qa_"):
+    if "/" in fname or "\\" in fname or not (fname.startswith("scene_")
+                                             or fname.startswith("qa_")
+                                             or fname.startswith("preview_")):
         raise HTTPException(400, "bad filename")
     p = _store().artifacts_dir(job_id) / "stills" / fname
     if not p.exists():

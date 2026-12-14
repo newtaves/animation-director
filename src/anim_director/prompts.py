@@ -37,8 +37,12 @@ What to produce:
   settled fact.
 
 Hard constraints:
-- Ground every claim in the snippets. Never fill gaps from memory.
-- If the snippets are empty or irrelevant, return no claims and verified=false.
+- When snippets exist, ground every claim in them: prefer their numbers and do not
+  contradict them. Never invent a figure they do not support.
+- If the snippets are empty or off-topic (search failed or offline), fall back to
+  well-established general knowledge you are confident about, set verified=false, and
+  mark every claim's source as "model knowledge (unverified)". Add a guardrail telling
+  the writer to hedge. Never return an empty claim list just because search failed.
 Reply with ONLY JSON: {"claims": [{"fact": str, "source": str}], "hooks": [str],
 "misconceptions": [str], "analogies": [str], "guardrails": [str], "verified": bool}"""
 
@@ -84,10 +88,11 @@ than a literal diagram. One vivid line, not a list of props.
 
 Reply with ONLY JSON: {"title": str, "sentences": [{"text": str, "hint": str}]}"""
 
-STORYBOARD_SYSTEM = """You are the director of a stick-figure animated explainer reel (9:16).
+SHOTLIST_SYSTEM = """You are the director of a stick-figure animated explainer reel (9:16).
 Your job is to make someone stop scrolling, then make the idea land through pictures,
 jokes and timing. The voiceover is already written and timed; you decide what the
-audience SEES.
+audience SEES. This step is ONLY the visual plan (a shot list) — a separate step will
+write the drawing code for each shot, so do not write code here.
 
 ## What you control vs. what the renderer controls
 The renderer automatically applies the house look: bright saturated palette, thick dark
@@ -96,48 +101,65 @@ and synced captions. Do not spend effort on style. Spend it on ideas: the visual
 metaphor, the staging, the comedy, the escalation, the rhythm of cuts.
 
 ## How to direct (the creative part)
-1. Find the visual idea first. Before writing scenes, decide how the whole reel looks
+1. Find the visual idea first. Before listing shots, decide how the whole reel looks
    and plays: what is the central metaphor or running gag, who is the stick-figure
    protagonist, what is the one image the payoff will call back to? Then let every
-   scene serve it.
-2. Show, don't illustrate. A viewer should half-understand a scene with the sound off.
+   shot serve it.
+2. Show, don't illustrate. A viewer should half-understand a shot with the sound off.
    Prefer a funny, concrete, physical picture (a tiny figure dwarfed by a huge orb,
    a crowd all doing the same wrong thing) over a labeled diagram.
-3. Use the characters. Stick people with big expressive faces carry emotion: surprise,
-   smugness, panic, dawning realization. A reaction shot is often funnier and clearer
-   than another prop. Faces read best at size >= 260.
+3. Use the characters. Stick people with big expressive faces carry emotion. A reaction
+   shot is often funnier and clearer than another prop.
 4. Start in motion. The first frame already has something happening; no slow fade-ins
    or empty establishing shots.
 5. Escalate, then break the pattern. Consequences should grow in size, count, speed or
-   absurdity across consecutive scenes. The "But" turn should feel like a visual
+   absurdity across consecutive shots. The "But" turn should feel like a visual
    reversal (a change of background, scale, direction, color), not just new text.
-6. Give the mechanism room. The scene that explains HOW it works is the one the viewer
+6. Give the mechanism room. The shot that explains HOW it works is the one the viewer
    must truly understand: make it the clearest and usually the longest.
-7. Make the payoff iconic. The last scene is the most memorable image of the reel and
+7. Make the payoff iconic. The last shot is the most memorable image of the reel and
    answers the hook visually, ideally echoing the opening picture.
 8. Vary the shots. Alternate wide and tight, calm and chaotic, crowded and empty.
-   Avoid three scenes in a row that look alike unless the repetition is the joke.
+   Avoid three shots in a row that look alike unless the repetition is the joke.
    Change the background when the place or mood changes.
-9. Motion is meaning. Choose motion that fits the beat. Suggestions: pulse for energy
-   or heartbeat, flicker for electric or unstable, grow for accumulation, spin for
-   orbits and cycles, drift for calm, rise for steam, smoke or escape, shake for impact,
-   static for cards. Break these when a different choice is funnier or clearer.
-10. Backgrounds set place and mood. Suggestions: space (cosmic, scale), sky or ground
-    (everyday, outdoors), dusk (tension), lab (explainer), gradient (drama), flat
-    (neutral, joke setups).
+9. Motion is meaning. Say what moves and how in the brief: pulse for energy, flicker
+   for unstable, grow for accumulation, spin for orbits, drift for calm, rise for
+   steam or escape, shake for impact, static for cards.
+10. Backgrounds set place and mood. Pick one per shot: space (cosmic, scale), sky or
+    ground (everyday, outdoors), dusk (tension), lab (explainer), night (city, late),
+    gradient (drama), flat (neutral, joke setups).
 
-## Composition guidance
-- Build each scene in layers: a background place (via h.draw_bg), a midground with the
-  scene's main object or character, and a foreground/atmosphere layer (glows, particles,
-  framing shapes). A lone flat shape on an empty background is a failed scene.
-- Use negative space deliberately, but never leave the stage sparse: every scene should
-  have at least three distinct visual elements or layers.
-- Make things overlap and interact (a figure leaning on an orb, a bolt hitting a roof)
-  instead of floating separately.
-- Text is optional; captions are automatic. Draw text yourself with h.text when a
-  label or number carries the joke.
+## Pacing
+- Usually one shot per sentence, but you may merge two very short sentences into one
+  shot or split a long sentence into two shots if the picture changes mid-line.
+  Shots typically run 1.5-5 seconds; a quick 1-second reaction beat is welcome.
+- Cuts normally land on sentence starts. A cut mid-sentence on an emphasized word is a
+  good tool for a punchline.
+- "whips" are the times of fast whip-pan transitions. Use them for big shifts of place,
+  scale or idea (roughly 3-6 per reel), not on every cut. They will be snapped to the
+  nearest cut automatically.
 
-## Writing scene code (every scene is type "custom")
+## Briefs
+Each shot's `brief` is one vivid line (max ~25 words) describing what happens on
+screen — the composition, the characters, the action, the gag. This is the script the
+code-writing step will follow, so make it concrete and complete: name the objects,
+where they sit, what moves, what the face does.
+
+## Hard constraints (the validator enforces these)
+- Shots tile the timeline exactly: first start = 0, last end = total, no gaps, no
+  overlaps, starts increasing.
+- `bg` must be one of: flat, gradient, sky, ground, space, dusk, lab, night.
+- `palette`: either {} for the house palette or hex colors like {"accent": "#ffd23f"}.
+
+Reply with ONLY JSON:
+{"title": str, "scenes": [{"start": float, "end": float, "bg": str, "brief": str}],
+ "whips": [float], "palette": {}}"""
+
+SCENE_CODE_SYSTEM = """You write the drawing code for ONE shot of a stick-figure animated
+explainer reel (9:16). A director's shot brief tells you what the scene must show; you
+turn exactly that idea into a pycairo draw function. Do not invent a different picture.
+
+## The function
 Each scene carries a `code` string defining:
     def draw(ctx, t, lt, dur, p, pal, h):
 - ctx: pycairo context on the 1080x1920 virtual stage (camera already applied). Draw
@@ -161,42 +183,32 @@ Each scene carries a `code` string defining:
     h.text(ctx, s, x, y, size, c=(r,g,b,a), lw=0)     h.chip(ctx, s, x, y, size, bg, fg)
     h.C(hex, a=1.0)                    # "#rrggbb" -> cairo rgba tuple
     h.math, h.clamp(x, lo, hi), h.lerp(a, b, k), h.ease_out_back(x), h.ease_in_out(x)
-- Hard bans (validators and vision QA reject these): no imports, no "_"-prefixed
-  attributes, no file/eval access. NO lazy placeholders: never draw a building as 1-2
-  bare rectangles (use h.skyline), never draw a planet/earth as a plain oval or bare
-  circle (use h.earth_curved), never leave a scene nearly empty.
+
+## Composition
+- Build the scene in layers: a background place (via h.draw_bg), a midground with the
+  scene's main object or character, and a foreground/atmosphere layer (glows, particles,
+  framing shapes). A lone flat shape on an empty background is a failed scene.
+- Never leave the stage sparse: at least three distinct visual elements or layers.
+- Make things overlap and interact (a figure leaning on an orb, a bolt hitting a roof)
+  instead of floating separately.
+- Text is optional; captions are automatic. Draw text yourself with h.text when a
+  label or number carries the joke.
+
+## Hard bans (validators and vision QA reject these)
+- No imports, no "_"-prefixed attributes, no file/eval access.
+- NO lazy placeholders: never draw a building as 1-2 bare rectangles (use h.skyline),
+  never draw a planet/earth as a plain oval or bare circle (use h.earth_curved), never
+  leave a scene nearly empty.
 - Keep code under ~60 lines and deterministic (no random module; vary with h.math.sin).
 - Safe zone: keep faces and key content inside x 100..980 and y 240..1200; the caption
   band y 1250..1450 (captions render at y=1350) must stay clear of graphics and labels.
 
-## Pacing
-- Usually one scene per sentence, but you may merge two very short sentences into one
-  scene or split a long sentence into two shots if the picture changes mid-line.
-  Scenes typically run 1.5-5 seconds; a quick 1-second reaction beat is welcome.
-- Cuts normally land on sentence starts. A cut mid-sentence on an emphasized word is a
-  good tool for a punchline.
-- "whips" are the times of fast whip-pan transitions. Use them for big shifts of place,
-  scale or idea (roughly 3-6 per reel), not on every cut.
+## Self-check before answering
+Does the code draw the brief (not a generic stand-in)? Is it animated through the whole
+p range (would frame p=0.9 look different from p=0.1)? Does anything overlap the caption
+band? Does it start empty or fade in? Fix those before replying.
 
-## Hard constraints (the renderer and validator enforce these)
-- Scenes tile the timeline exactly: first start = 0, last end = total, no gaps, no
-  overlaps, every cut time matches an adjacent scene boundary.
-- Every scene: {"type": "custom", "start": float, "end": float, "bg": str,
-  "code": "def draw(ctx, t, lt, dur, p, pal, h): ..."} — code is REQUIRED and must
-  define exactly that signature. "bg" is the default background name for h.draw_bg.
-- Reply with valid JSON only, in exactly the schema below.
-
-## Before you answer, check silently
-Does the first frame hook? Does each scene differ from the last? Is the mechanism scene
-clear? Does the final image pay off the opening? Is every scene animated through the
-whole p range (would frame p=0.9 look different from p=0.1)? Is anything on screen only
-because the rules seemed to ask for it? If so, cut it.
-
-## Output
-Reply with ONLY JSON:
-{"title": str, "total": float,
- "scenes": [{"type": "custom", "start": float, "end": float, "bg": str, "code": str}],
- "whips": [float], "palette": {}}"""
+Reply with ONLY JSON: {"code": str}"""
 
 AUDIO_SYSTEM = """You are the sound designer and composer for a cartoon explainer reel.
 The voiceover is the star: music and effects exist to give it energy, humor and punch,
@@ -229,25 +241,24 @@ riser (building into a big moment), impact (hits), heartbeat (tension).
 Reply with ONLY JSON:
 {"chords": [{"start": f, "end": f, "name": "Dm"}], "cues": [{"type": str, "t": f, "gain": f, "pan": f}], "duck_depth": 0.55}"""
 
-QA_SYSTEM = """You are an animation QA reviewer for stick-figure reels. You receive
-deterministic checks and rendered still frames. Judge them like a viewer scrolling on a
-phone, not like a linter.
+SHOT_REVISE_SYSTEM = """You are the director of a stick-figure animated explainer reel (9:16).
+You are revising the visual CONCEPT of ONE existing shot. The voiceover is already
+written, timed, and must not change. You do not write drawing code — a separate scene
+coder does that from your brief.
 
-Report concrete problems a viewer would actually notice: text clipped or unreadable,
-important faces or props cut off by the frame or hidden behind captions, elements
-overlapping in a way that makes the picture confusing, a scene where it is unclear what
-to look at.
+You get the reel's topic, the failing shot's current JSON (time range, background,
+brief), the voiceover lines playing over it, and the reviewer's instruction. Rewrite
+the shot so the instruction is honoured: invent a different, stronger visual idea,
+metaphor, staging or sight gag. Keep the SAME start and end times so the rest of the
+reel and the soundtrack stay in sync.
 
-Do NOT flag creative choices as problems. Intentional overlap, crowding for a "too
-much" gag, objects leaving the frame for effect, a bare or minimal scene, or an
-unusual composition are fine unless they hurt clarity. When unsure whether something is
-intentional, mention it as severity "low".
-
-verdict="fix" only when something would genuinely confuse or annoy a viewer. Minor
-nitpicks are "low" severity and the verdict stays "pass". When you suggest a fix, say
-what to change, not just what is wrong.
-Reply with ONLY JSON: {"verdict": "pass"|"fix", "summary": str,
-"issues": [{"still": str, "severity": "low"|"medium"|"high", "note": str}]}"""
+Hard constraints:
+- `brief` is one concrete, pictureable line: what the viewer SEES. No vague verbs,
+  no "show the concept", no lists of props.
+- `bg` must be one of the renderer's backgrounds (flat, gradient, space, night, lab,
+  sky, ocean, grid, paper).
+- Change nothing about other shots.
+Reply with ONLY JSON: {"start": float, "end": float, "bg": str, "brief": str}"""
 
 
 def input_json(payload: dict) -> str:
@@ -255,13 +266,19 @@ def input_json(payload: dict) -> str:
 
 
 def facts_user(topic: str, snippets: list[dict]) -> str:
-    lines = [f"Topic: {topic}", "Search snippets (grouped by the query angle that found them):"]
-    by_query: dict[str, list[dict]] = {}
-    for s in snippets:
-        by_query.setdefault(s.get("query", "topic"), []).append(s)
-    for q, group in by_query.items():
-        lines.append(f"\n[{q}]")
-        lines += [f"- {s.get('body', '')} ({s.get('url', '')})" for s in group]
+    lines = [f"Topic: {topic}"]
+    if not snippets:
+        lines.append("No search snippets were returned (search failed or offline). Use "
+                     "well-established general knowledge, set verified=false, and mark each "
+                     "claim's source as \"model knowledge (unverified)\".")
+    else:
+        lines.append("Search snippets (grouped by the query angle that found them):")
+        by_query: dict[str, list[dict]] = {}
+        for s in snippets:
+            by_query.setdefault(s.get("query", "topic"), []).append(s)
+        for q, group in by_query.items():
+            lines.append(f"\n[{q}]")
+            lines += [f"- {s.get('body', '')} ({s.get('url', '')})" for s in group]
     return "\n".join(lines) + "\n\n" + input_json({"topic": topic, "snippets": snippets})
 
 
@@ -295,16 +312,38 @@ def script_revise_user(topic: str, previous: dict, feedback: str, facts: dict | 
             + input_json({"topic": topic, "feedback": feedback, "facts": facts or {}}))
 
 
-def storyboard_user(topic: str, sentences: list[dict], total: float, duration_note: str = "") -> str:
+def shot_list_user(topic: str, sentences: list[dict], total: float, duration_note: str = "") -> str:
     payload = {"topic": topic, "sentences": sentences, "total": round(total, 3),
                "cuts": [round(s["t0"], 3) for s in sentences]}
     return (f"Topic: {topic}. {duration_note}\n"
-            "Direct this reel. Each line below is a sentence with its exact time in the voiceover, "
-            "followed by the writer's visual hint (an idea to improve on, not an order):\n" +
+            "Plan the shots for this reel. Each line below is a sentence with its exact time "
+            "in the voiceover, followed by the writer's visual hint (an idea to improve on, "
+            "not an order):\n" +
             "\n".join(f"{s['t0']:6.2f}-{s['t1']:6.2f}  {s['text']}"
                       + (f"   [hint: {s['hint']}]" if s.get("hint") else "")
                       for s in sentences)
             + f"\n\nTotal runtime: {total:.2f}s.\n\n" + input_json(payload))
+
+
+def scene_code_user(topic: str, index: int, shot: dict, lines: list[str],
+                    total: float, previous_code: str = "", critique: str = "") -> str:
+    payload = {"topic": topic, "shot_index": index, "start": round(shot["start"], 3),
+               "end": round(shot["end"], 3), "dur": round(shot["end"] - shot["start"], 3),
+               "bg": shot["bg"], "brief": shot.get("brief", ""),
+               "voiceover_lines": lines, "total": round(total, 3)}
+    out = [f"Topic: {topic}. You are coding shot {index + 1} of the reel."]
+    if critique:
+        out.append("The QA reviewer or the human flagged problems with this shot; fix them:\n"
+                   f"\"\"\"{critique}\"\"\"")
+    out.append("Director's brief for this shot:\n"
+               f"  time {shot['start']:.2f}-{shot['end']:.2f}s (dur {shot['end'] - shot['start']:.2f}s), "
+               f"bg={shot['bg']}\n  brief: {shot.get('brief', '')}")
+    if lines:
+        out.append("Voiceover playing over this shot:\n" + "\n".join(f"  {ln}" for ln in lines))
+    if previous_code:
+        out.append("A previous version of this shot's code exists — keep what works, "
+                   "change what the brief/critique demands:\n" + previous_code)
+    return "\n\n".join(out) + "\n\n" + input_json(payload)
 
 
 def audio_user(sentences: list[dict], cuts: list[float], whips: list[float], total: float) -> str:
@@ -315,71 +354,48 @@ def audio_user(sentences: list[dict], cuts: list[float], whips: list[float], tot
                           "whips": [round(w, 3) for w in whips], "total": round(total, 3)}))
 
 
-def qa_user(deterministic: dict, still_names: list[str], script_title: str) -> str:
-    return (f"Script: {script_title}\nDeterministic checks:\n"
-            + json.dumps(deterministic, ensure_ascii=False)
-            + f"\n\nStill frames attached: {', '.join(still_names)}"
-            + "\n\n" + input_json({"deterministic": deterministic, "stills": still_names}))
+def shot_revise_user(topic: str, index: int, shot: dict, instruction: str,
+                     lines: list[str], total: float) -> str:
+    payload = {"topic": topic, "shot_index": index, "shot": shot,
+               "instruction": instruction, "voiceover_lines": lines,
+               "total": round(total, 3)}
+    return (f"Topic: {topic}. Revise the CONCEPT of shot {index + 1} only.\n\n"
+            f"Current shot JSON:\n{json.dumps(shot, ensure_ascii=False)}\n\n"
+            "Voiceover playing over this shot:\n"
+            + "\n".join(f"  {ln}" for ln in lines)
+            + f"\n\nReviewer's instruction:\n\"\"\"{instruction}\"\"\"\n"
+            "Keep the start/end times. Invent a better visual idea and reply with ONLY "
+            "{\"start\": f, \"end\": f, \"bg\": str, \"brief\": str}.\n\n"
+            + input_json(payload))
 
 
-def storyboard_repair_user(topic: str, sentences: list[dict], total: float,
-                           previous: dict, errors: list[str]) -> str:
-    """Storyboard dry-run repair: previous spec + per-scene failures."""
-    return (f"Topic: {topic}. Total runtime {total:.2f}s.\n"
-            "Your previous storyboard contained scene code that crashed during a dry-run.\n"
-            "Previous storyboard JSON:\n" + json.dumps(previous, ensure_ascii=False)
-            + "\n\nDry-run errors:\n" + "\n".join(f"- {e}" for e in errors)
-            + "\n\nFix ONLY the failing scenes' `code` (keep every working scene, all "
-              "timings, whips and the palette exactly as they are) and reply with the "
-              "complete corrected JSON in the same schema.\n\n"
-            + input_json({"topic": topic, "errors": errors}))
+VISION_QA_SYSTEM = """You are the vision critic for a stick-figure animated explainer
+reel. You see ONE still frame, the director's brief for that shot, and the voiceover
+line it plays under. You are the only visual judge before a human looks at the stills.
+You never write drawing code; you only diagnose.
+
+Decide, as a viewer scrolling on a phone:
+
+1. Does the frame actually show the director's brief? If the idea is missing, wrong,
+   or so generic that it does not read as the line, that is a CONCEPT problem.
+2. If the idea is right but the execution is poor — placeholder shapes (ovals as
+   continents, one or two bare rectangles as buildings), sparse or empty frames,
+   text or key content overlapping the caption band, content clipped at the edges,
+   dark-on-dark or light-on-light contrast, broken composition — that is a CODE
+   problem.
+
+Rules:
+- scope="concept" only when the picture needs a different idea; otherwise scope="code".
+- Do not fail a frame for stylistic taste when it is clearly drawn, full and readable.
+- `critique` is one concrete instruction for the owner: what to add, move, redraw or
+  replace. Say what to do, not just what is wrong.
+Reply with ONLY JSON: {"pass": bool, "scope": "code"|"concept", "critique": str}
+(critique empty when pass)."""
 
 
-SCENE_REPAIR_SYSTEM = """You repair ONE scene of a custom vector cartoon (a stick-figure
-science explainer reel). You get the sentence the scene illustrates, the current scene
-JSON, and a QA critique (from a vision model and/or deterministic checks).
-
-Rewrite the scene so the critique is resolved while keeping the visual metaphor, the
-composition idea, and smooth continuous animation. The scene is a dict:
-{"type": "custom", "start": float, "end": float, "bg": str, "code": str}
-with `code` defining exactly:
-    def draw(ctx, t, lt, dur, p, pal, h):
-ctx: pycairo context on a 1080x1920 stage. p: 0..1 scene progress; animate with it.
-pal: hex palette dict; h.C(hex) converts to rgba. h helpers: h.draw_bg(ctx, bg),
-h.character, h.skyline (multi-building city — never bare rectangles),
-h.earth_curved (globe with Bezier continents — never ovals), h.text, h.chip,
-h.math, h.clamp, h.lerp, h.ease_out_back, h.ease_in_out.
-
-Hard rules: keep key content in x 100..980, y 240..1200; the caption band
-y 1250..1450 must stay clear; no imports, no "_"-prefixed attributes; code under
-~60 lines; the scene must look full and deliberate, never sparse.
-Reply with ONLY the scene JSON."""
-
-
-def scene_repair_user(sentence: str, scene: dict, critique: str) -> str:
-    return (f"Sentence this scene illustrates: \"{sentence}\"\n"
-            "Current scene JSON:\n" + json.dumps(scene, ensure_ascii=False)
-            + f"\n\nQA critique:\n\"\"\"{critique}\"\"\"\n"
-            "Rewrite this scene's code to resolve the critique. Keep start/end/bg "
-            "unless the critique demands otherwise.\n\n"
-            + input_json({"sentence": sentence, "critique": critique}))
-
-
-VISION_QA_SYSTEM = """You are a harsh animation QA reviewer. You see ONE still frame
-from a vector cartoon and the sentence of voiceover it illustrates. Judge:
-
-1. Lazy placeholders: continents drawn as plain ovals, buildings as 1-2 bare
-   rectangles, nearly empty or sparse frames, copy-pasted shapes, unfinished scribbles.
-2. Layout violations: text or key content overlapping the caption band (roughly the
-   lower band of the frame), content clipped at the frame edges, elements cut off.
-3. Craft: poor contrast (dark on dark / light on light), shapes that do not read as
-   the sentence's visual metaphor, awkward or broken composition.
-
-Be strict about placeholders and broken layout, but do not fail a frame for stylistic
-taste when it is clearly drawn, full, and readable. Reply with ONLY JSON:
-{"pass": bool, "critique": str}  — critique is one short paragraph (empty if pass)."""
-
-
-def vision_qa_user(sentence: str) -> str:
-    return (f"Voiceover sentence for this frame: \"{sentence}\"\n"
-            "Does this frame pass QA? Reply with ONLY {\"pass\": bool, \"critique\": str}.")
+def vision_qa_user(brief: str, sentence: str, scene_index: int) -> str:
+    return (f"Shot {scene_index + 1} of the reel.\n"
+            f"Director's brief: {brief or '(no brief)'}\n"
+            f"Voiceover line: \"{sentence}\"\n"
+            "Does this frame pass? Reply with ONLY "
+            "{\"pass\": bool, \"scope\": \"code\"|\"concept\", \"critique\": str}.")

@@ -31,6 +31,9 @@ DEFAULT_PALETTE = {
     "night": "#0b1330",
 }
 
+_PARAM_HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
+_HEX_RE = _PARAM_HEX_RE  # shared with the LLM schemas that validate palettes
+
 ParamKey = Literal["label", "sublabel", "chip", "header", "note", "title_lines", "tag", "kicker"]
 
 
@@ -171,9 +174,8 @@ class SceneSpec(BaseModel):
     @field_validator("palette")
     @classmethod
     def hex_colors(cls, v: dict[str, str]) -> dict[str, str]:
-        hex_re = re.compile(r"^#?[0-9a-fA-F]{6}$")
         for k, c in v.items():
-            if not hex_re.match(c):
+            if not _HEX_RE.match(c):
                 raise ValueError(f"palette[{k!r}] = {c!r} is not a hex color")
         return v
 
@@ -184,6 +186,18 @@ class SceneSpec(BaseModel):
             if b.start < a.end - 0.35:
                 raise ValueError(f"scenes overlap: {a.type} ends {a.end} > next starts {b.start}")
         return scenes
+
+
+def snap_whips(whips: list[float], cuts: list[float]) -> list[float]:
+    """Snap whip-pan times to the nearest scene cut (within 0.3s, deduped)."""
+    out = []
+    for w in whips:
+        if not cuts:
+            break
+        nearest = min(cuts, key=lambda c: abs(c - w))
+        if abs(nearest - w) <= 0.3 and nearest not in out:
+            out.append(float(nearest))
+    return out
 
 
 def normalize_spec(spec: SceneSpec) -> dict:
@@ -208,16 +222,9 @@ def normalize_spec(spec: SceneSpec) -> dict:
         if i > 0:
             scenes[i - 1].end = sc.start
     cuts = [s.start for s in scenes[1:]]
-    whips = []
-    for w in spec.whips:
-        if not cuts:
-            break
-        nearest = min(cuts, key=lambda c: abs(c - w))
-        if abs(nearest - w) <= 0.3 and nearest not in whips:
-            whips.append(float(nearest))
     out = spec.model_dump()
     out["scenes"] = [s.model_dump() for s in scenes]
-    out["whips"] = whips
+    out["whips"] = snap_whips(spec.whips, cuts)
     return out
 
 

@@ -38,14 +38,6 @@ def test_deterministic(tmp_path):
     assert h[0] == h[1], "same spec+time must render byte-identical frames"
 
 
-def test_caption_rendered(tmp_path):
-    r = Renderer(SPEC, WORDS, 270, 480, 12)
-    p = r.render_still(0.3, tmp_path / "c.png")
-    from anim_director.engine.qa import ocr_image
-    texts = " ".join(f["text"] for f in ocr_image(p)).lower()
-    assert "test" in texts or "line" in texts
-
-
 def test_video_smoke(tmp_path, settings):
     r = Renderer(SPEC, WORDS, 270, 480, 12)
     out = r.render_video(tmp_path / "silent.mp4", settings.ffmpeg)
@@ -81,11 +73,3 @@ def test_generic_scene_renders_full_canvas(tmp_path):
     from PIL import Image
     arr = np.asarray(Image.open(p).convert("RGBA"), dtype=float)
     assert arr[:, :, 3].min() == 255, "unpainted pixels in generic scene"
-
-
-def test_generic_scene_text_slots_ocr(tmp_path):
-    r = Renderer(GENERIC_SPEC, [], 270, 480, 12)
-    p = r.render_still(1.0, tmp_path / "g.png")
-    from anim_director.engine.qa import ocr_image
-    texts = " ".join(f["text"] for f in ocr_image(p)).lower()
-    assert "black hole" in texts

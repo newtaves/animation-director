@@ -1,5 +1,6 @@
 """Runner: drives the graph per job, persists the state mirror, handles HITL decisions."""
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .graph import build_graph, open_checkpointer
 from .llm import LLMClient, fake_llm_map
 from .nodes.stages import Deps
 from .store import JobStore
+from . import telemetry
 from .utils import STAGE_ORDER, console
 
 console = Console()
@@ -48,6 +50,13 @@ class Runner:
     def _run_graph(self, graph, inp, config):
         """Stream the run so the CLI shows stage progress instead of silence.
         Returns the interrupt payload when the graph parks at a review gate."""
+        telemetry.bind_job(self.store.dir(config["configurable"]["thread_id"]))
+        try:
+            return self._stream(graph, inp, config)
+        finally:
+            telemetry.unbind_job()
+
+    def _stream(self, graph, inp, config):
         interrupt_payload = None
         last = time.time()
         for chunk in graph.stream(inp, config, stream_mode="updates"):
@@ -61,12 +70,17 @@ class Runner:
                         console.print(f"[yellow]-> paused for review:[/yellow] "
                                       f"{interrupt_payload.get('stage')} "
                                       f"({interrupt_payload.get('title', '')})")
+                        telemetry.log_event("gate", stage=interrupt_payload.get("stage"),
+                                            title=interrupt_payload.get("title", ""))
                     except Exception:  # noqa: BLE001
                         console.print("[yellow]-> paused for review[/yellow]")
                 elif name == "__end__":
                     continue
                 else:
                     console.print(f"  [cyan]-> {name}[/cyan] ({dt:.1f}s)")
+                    telemetry.log_event("stage", stage=name.replace("gate_", ""),
+                                        gate=name.startswith("gate_"),
+                                        duration_s=round(dt, 3))
         return interrupt_payload
 
     def _persist(self, job_id: str, config: dict, interrupt_payload: dict | None = None) -> dict:
@@ -92,13 +106,24 @@ class Runner:
         return True
 
     # ---------- actions ----------
+    def _log(self, job_id: str, kind: str, **fields):
+        """Log one telemetry event for a job from outside a running graph."""
+        try:
+            telemetry.bind_job(self.store.dir(job_id))
+            telemetry.log_event(kind, **fields)
+        finally:
+            telemetry.unbind_job()
+
     def start(self, job_id: str) -> dict:
         entry = next((e for e in self.store.list_jobs() if e.get("job_id") == job_id), {})
+        self._log(job_id, "decision", action="start", topic=entry.get("topic", ""))
         graph, config = self._graph_for(job_id)
         init = {"job_id": job_id, "topic": entry.get("topic", ""), "tiny": entry.get("tiny", False),
                 "style": {}, "stage_statuses": {}, "artifacts": {},
                 "revisions": {}, "feedback": None, "manual_edit": False, "error": None,
-                "finished": False}
+                "finished": False, "auto_approve": entry.get("auto_approve"),
+                "qa_rounds": 0, "target_scenes": [], "concept_scenes": [],
+                "scene_directives": {}}
         try:
             with self.store.lock(job_id):
                 self.store.register(job_id, status="running")
@@ -120,6 +145,9 @@ class Runner:
         if not state.get("review"):
             raise RuntimeError(f"job {job_id} is not waiting for review "
                                f"(status: {self.store.registry()['jobs'][job_id]['status']})")
+        self._log(job_id, "decision", action=decision.get("action"),
+                  stage=state["review"].get("stage"),
+                  note=(decision.get("feedback") or "")[:200] or None)
         graph, config = self._graph_for(job_id)
         try:
             with self.store.lock(job_id):
@@ -135,6 +163,8 @@ class Runner:
         the target re-runs, and every later gate re-opens for review."""
         if target not in STAGE_ORDER:
             raise ValueError(f"unknown stage {target!r}; stages: {STAGE_ORDER}")
+        self._log(job_id, "decision", action="redo", stage=target,
+                  note=feedback[:200] or None)
         graph, config = self._graph_for(job_id)
         try:
             with self.store.lock(job_id):
@@ -150,7 +180,9 @@ class Runner:
                     **{s: "pending" for s in STAGE_ORDER[idx:]},
                 }
                 values.update({"review": None, "finished": False, "error": None,
-                               "manual_edit": False, "last_decision": None})
+                               "manual_edit": False, "last_decision": None,
+                               "qa_rounds": 0, "target_scenes": [],
+                               "concept_scenes": [], "scene_directives": {}})
                 interrupt_payload = self._run_graph(graph, values, config)
         except Exception as exc:  # noqa: BLE001
             self._fail(job_id, exc)
@@ -172,6 +204,11 @@ class Runner:
 
     def _fail(self, job_id: str, exc: Exception):
         console.print(f"[bold red]stage failed:[/bold red] {exc}")
+        try:
+            telemetry.bind_job(self.store.dir(job_id))
+            telemetry.log_event("error", error=str(exc)[:600])
+        finally:
+            telemetry.unbind_job()
         self.store.register(job_id, status="failed", error=str(exc)[:500])
 
     # ---------- interactive CLI resume ----------
@@ -189,9 +226,28 @@ class Runner:
                                 border_style="yellow"))
             can_fb = review.get("can_feedback", True)
             choices = "a=approve, f=feedback, e=edit manually, s=skip, w=web, q=quit"
+            if review.get("can_revise"):
+                choices = "a=approve, r=revise scenes, f=feedback, e=edit manually, s=skip, w=web, q=quit"
             ans = console.input(f"[bold]{choices}[/bold] > ").strip().lower()
             if ans == "a":
                 self.act(job_id, {"action": "approve"})
+            elif ans == "r" and review.get("can_revise"):
+                console.print("[dim]one edit per line: <scene#> <code|concept> <instruction>[/dim]")
+                edits = []
+                while True:
+                    line = console.input("edit (blank = apply)> ").strip()
+                    if not line:
+                        break
+                    parts = line.split(None, 2)
+                    if len(parts) < 3 or not parts[0].isdigit():
+                        console.print("[red]need: <scene#> <code|concept> <instruction>[/red]")
+                        continue
+                    edits.append({"scene": int(parts[0]),
+                                  "mode": "replace_concept" if parts[1].lower().startswith("con")
+                                  else "tweak_code",
+                                  "instruction": parts[2]})
+                if edits:
+                    self.act(job_id, {"action": "revise", "edits": edits})
             elif ans == "f" and can_fb:
                 fb = console.input("feedback> ").strip()
                 if fb:

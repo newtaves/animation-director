@@ -41,6 +41,25 @@ class JobState(TypedDict, total=False):
     audio_spec: dict[str, Any] | None
     scene_spec: dict[str, Any] | None
     qa_report: dict[str, Any] | None
+    # visual plan produced by the shot_list stage (consumed by storyboard)
+    shot_plan: dict[str, Any] | None
+
+    # ---- QA revision loop (vision critic diagnoses, owners rewrite) ----
+    # completed auto-repair rounds for the current QA pass; capped by qa_max_rounds
+    qa_rounds: int
+    # scene indices that must be rewritten next (empty when nothing is targeted)
+    target_scenes: list[int] | None
+    # targets whose CONCEPT is wrong (shot_list must rewrite their brief first)
+    concept_scenes: list[int] | None
+    # scene index -> concrete instruction from the vision critic or the human
+    scene_directives: Annotated[dict[int, str], merge_dict]
+
+    # hash of the audio stage's inputs (sentences/cuts/whips/total): when unchanged,
+    # the audio stage reuses the existing spec + mix instead of regenerating
+    audio_inputs_sha: str | None
+
+    # per-job auto-approve: "all" | "none" | comma-separated stages; None = settings
+    auto_approve: str | None
 
     # stage -> last feedback string (kept for display after the node clears `feedback`)
     last_feedback: Annotated[dict[str, str], merge_dict]

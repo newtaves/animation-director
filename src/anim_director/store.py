@@ -76,17 +76,20 @@ class JobStore:
         return self._valid(job_id) and self.state_path(job_id).exists()
 
     # ---------- state mirror ----------
-    def create(self, topic: str, tiny: bool = False, style: dict | None = None) -> str:
+    def create(self, topic: str, tiny: bool = False, style: dict | None = None,
+               auto: str | None = None) -> str:
         job_id = uuid.uuid4().hex[:10]
         d = self.dir(job_id)
         (d / "artifacts").mkdir(parents=True)
-        self.register(job_id, topic=topic, tiny=tiny, status="created")
+        self.register(job_id, topic=topic, tiny=tiny, status="created",
+                      auto_approve=(auto.strip() if auto and auto.strip() else None))
         return job_id
 
     def save_state(self, job_id: str, state: dict) -> None:
         write_json(self.state_path(job_id), state)
         statuses = state.get("stage_statuses", {})
-        current = next((s for s in ["research", "script", "voice", "audio", "storyboard", "render", "qa", "mux"]
+        from .utils import STAGE_ORDER
+        current = next((s for s in STAGE_ORDER
                         if statuses.get(s) not in (None, "approved", "skipped")), None)
         status = "finished" if state.get("finished") else ("review" if state.get("review") else "running")
         self.register(job_id, status=status, stage=current,
@@ -105,7 +108,13 @@ class JobStore:
     # ---------- artifacts ----------
     def record_artifact(self, state: dict, name: str, path: Path) -> dict:
         """Return the artifacts-dict entry for a freshly produced file."""
+        from . import telemetry
         prev = (state.get("artifacts") or {}).get(name, {})
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = None
+        telemetry.log_event("artifact", name=name, bytes=size)
         return {"path": str(path), "sha256": sha256_file(path),
                 "revision": prev.get("revision", 0) + 1}
 
